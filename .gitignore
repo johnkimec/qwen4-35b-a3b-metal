@@ -1,0 +1,11 @@
+# Agent
+.agents/
+skills-lock.json
+
+# Model
+models/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
