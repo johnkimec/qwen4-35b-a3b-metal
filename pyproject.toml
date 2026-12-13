@@ -1,0 +1,11 @@
+[project]
+name = "qwen4-35b-a3b-metal"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "accelerate>=1.16.0",
+    "gguf>=0.19.0",
+    "numpy>=2.5.5",
+    "torch>=2.15.0",
+    "transformers>=5.27.1",
+]
