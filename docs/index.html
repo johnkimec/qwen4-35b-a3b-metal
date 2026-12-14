@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>qwen4-35b-a3b-metal · journal</title>
+<meta name="description" content="Notes from writing a Metal inference engine for Qwen4-35B-A3B from scratch.">
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+<div class="wrap">
+  <h1>qwen4-35b-a3b-metal</h1>
+  <div class="meta">Engineering journal</div>
+  <p>I'm writing my own Metal inference engine in C++ for Qwen4-35B-A3B on my 32-core M1 Max.
+  These are just bits I learned or found interesting along the way.
+  Code: <a href="https://github.com/johnkimec/qwen4-35b-a3b-metal">github.com/johnkimec/qwen4-35b-a3b-metal</a>.</p>
+
+  <ul class="entries">
+    <!-- newest first -->
+    <li>
+      <span class="date">Dec 13, 2026</span><br>
+      <a class="title" href="entries/q4k-unpack/">How a Q4_K block unpacks</a>
+      <p>So how exactly do we get from a 144-byte block to 256 floats?</p>
+    </li>
+  </ul>
+</div>
+</body>
+</html>

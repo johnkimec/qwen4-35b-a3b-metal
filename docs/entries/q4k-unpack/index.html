@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How a Q4_K block unpacks · qwen4-35b-a3b-metal</title>
+<meta name="description" content="Step through one real Q4_K super-block from Qwen4-35B-A3B, byte by byte, until it becomes 256 floats.">
+<link rel="stylesheet" href="../../assets/site.css">
+<style>
+  .stepper { display: grid; grid-template-columns: auto 1fr; gap: 32px; margin: 24px 0 8px; align-items: start; }
+  @media (max-width: 980px) { .stepper { grid-template-columns: 1fr; } }
+
+  .lbl { font-family: var(--hand); color: var(--muted); font-size: 17px; margin: 0 0 6px; }
+  #bytes { display: grid; grid-template-columns: repeat(16, 34px); gap: 3px; }
+  .byte { height: 30px; display: flex; align-items: center; justify-content: center; font: 14px var(--mono);
+          border: 1.5px solid #dee2e6; border-radius: 4px; background: #fff; transition: all .25s; }
+  .byte span { padding: 0 1px; border-radius: 2px; }
+  .byte.tint.dd { background: var(--orange-l); border-color: var(--orange); }
+  .byte.tint.sc { background: var(--blue-l); border-color: var(--blue); }
+  .byte.tint.qs { background: var(--green-l); border-color: var(--green); }
+  .byte.dim { opacity: .28; }
+  .byte.on { border-width: 2px; box-shadow: 0 0 0 1px currentColor inset; }
+  .byte.lo-on .lo { background: var(--blue); color: #fff; }
+  .byte.hi-on .hi { background: var(--violet); color: #fff; }
+  .byte.trace { outline: 3px solid var(--red); outline-offset: 1px; opacity: 1; }
+  .byte.trace-lo .lo, .byte.trace-hi .hi { background: var(--red); color: #fff; }
+
+  #weights { display: grid; grid-template-columns: repeat(16, 34px); gap: 3px; margin-top: 4px; }
+  .glabel { grid-column: 1 / -1; font: 13px var(--hand); color: var(--muted); margin: 6px 0 -1px; }
+  .w { height: 22px; border-radius: 3px; border: 1.5px dashed #dee2e6; transition: background .3s; }
+  .w.on { border: 1.5px solid rgba(0,0,0,.12); cursor: pointer; }
+  .w.on:hover { outline: 2px solid var(--ink); }
+  .w.sel { outline: 3px solid var(--red); outline-offset: 1px; }
+  .key { font: 13px var(--hand); color: var(--muted); margin-top: 8px; }
+  .key i { display: inline-block; width: 12px; height: 12px; border-radius: 2px; vertical-align: -1px; margin: 0 4px 0 10px; }
+
+  .side { position: sticky; top: 16px; min-width: 0; }
+  .nav { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+  .nav button.btn { font: 19px var(--hand); background: #fff; border: 2px solid var(--ink); border-radius: 8px;
+                    padding: 4px 14px; cursor: pointer; }
+  .nav button.btn:disabled { opacity: .3; cursor: default; }
+  .nav button.btn:not(:disabled):hover { background: var(--yellow-l); }
+  #stepno { font: 17px var(--hand); color: var(--muted); margin-left: auto; }
+  #dots { display: flex; gap: 6px; margin-bottom: 18px; flex-wrap: wrap; }
+  .dot { width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--ink); background: #fff; padding: 0; cursor: pointer; }
+  .dot.cur { background: var(--ink); }
+  #title { font: 30px/1.2 var(--hand); margin: 0 0 8px; }
+  #prose { margin: 0 0 16px; }
+  #panel { border: 2px solid var(--ink); border-radius: 10px; padding: 16px 18px; background: #fff; min-height: 120px; overflow-x: auto; }
+  #panel .row { margin: 6px 0; }
+  #panel .small { font-size: 13.5px; }
+  #panel .big { font-size: 20px; margin: 12px 0 4px; padding: 8px 12px; background: var(--yellow-l); border-radius: 6px; }
+  #panel .muted, .muted { color: var(--muted); }
+  .blue { color: var(--blue); } .violet { color: var(--violet); } .green { color: var(--green); }
+  .red { color: var(--red); } .orange { color: var(--orange); }
+  .parts div { margin: 6px 0; }
+  .chip { display: inline-block; width: 16px; height: 16px; border-radius: 3px; vertical-align: -2px; margin-right: 8px; border: 1.5px solid; }
+  .chip.dd { background: var(--orange-l); border-color: var(--orange); }
+  .chip.sc { background: var(--blue-l); border-color: var(--blue); }
+  .chip.qs { background: var(--green-l); border-color: var(--green); }
+  .bits16 { display: flex; gap: 2px; margin: 10px 0 4px; }
+  .bit { display: inline-flex; width: 22px; height: 26px; align-items: center; justify-content: center;
+         font: 14px var(--mono); border: 1.5px solid #adb5bd; border-radius: 3px; margin-right: 2px; background: #fff; }
+  .bit.s { background: var(--red-l); } .bit.e { background: var(--orange-l); } .bit.m { background: var(--blue-l); }
+  .bit.b6 { background: var(--blue-l); } .bit.v6 { background: var(--violet-l); } .bit.spare { background: #e9ecef; color: #868e96; }
+  .legend span { margin-right: 14px; font-size: 13px; padding: 1px 6px; border-radius: 3px; }
+  .legend .s { background: var(--red-l); } .legend .e { background: var(--orange-l); } .legend .m { background: var(--blue-l); }
+  .bitline { display: flex; align-items: center; margin: 3px 0; }
+  .bitline .lab { width: 34px; font-size: 14px; }
+  .bitline .bit { width: 20px; height: 22px; font-size: 13px; }
+  .bitline .arrow { margin-left: 10px; font-size: 14px; }
+  .tbl { border-collapse: collapse; margin-top: 12px; font-size: 13.5px; }
+  .tbl th, .tbl td { padding: 3px 7px; text-align: right; border-bottom: 1px solid #f1f3f5; }
+  .tbl th { color: var(--muted); font-weight: normal; }
+  .tbl tr.sep td { border-top: 1.5px solid var(--line); }
+  .hint { font: 16px var(--hand); color: var(--muted); margin-top: 10px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <a class="back" href="../../">← journal</a>
+  <h1>How a Q4_K block unpacks</h1>
+  <div class="meta">Dec 13, 2026</div>
+
+  <p>The routed experts in Qwen4-35B-A3B's GGUF are stored as <code>Q4_K</code>: 4-bit weights in blocks of 256, with a
+  two-level set of scales. Yup, I know. <code>Q4_K</code> has been around for a while. I just never took time to understand it! Oh well, better late than never.</p>
+
+  <p>Below is one real block from the model file. Step through it with the buttons or the arrow keys.</p>
+</div>
+
+<div class="wide">
+  <div class="stepper">
+    <div>
+      <div class="lbl">144 bytes in</div>
+      <div id="bytes"></div>
+      <div class="lbl" style="margin-top:22px">256 weights out</div>
+      <div id="weights"></div>
+      <div class="key"><i style="background:rgba(240,140,0,.8)"></i>negative<i style="background:rgba(25,113,194,.8)"></i>positive</div>
+    </div>
+    <div class="side">
+      <div class="nav">
+        <button class="btn" id="prev">← back</button>
+        <button class="btn" id="next">next →</button>
+        <span id="stepno"></span>
+      </div>
+      <div id="dots"></div>
+      <h2 id="title"></h2>
+      <p id="prose"></p>
+      <div id="panel"></div>
+      <div class="hint">← / → keys work too</div>
+    </div>
+  </div>
+</div>
+
+<div class="wrap">
+  <h2>What I took away</h2>
+  <ul>
+    <li><b>Two floats per 256 weights.</b> <code>d</code> and <code>dmin</code> are the only real numbers; everything else is a small integer.</li>
+    <li><b>Unpacking costs about one FMA per weight</b> (<code>w = A·q − B</code>). That's nearly free, because decode is waiting on memory anyway.</li>
+    <li><b>In this model, 4-bit mostly saves memory, not time.</b> All 256 experts have to sit in RAM, but each token only reads 8 of them.
+    So the experts are only ~17% of the bytes read per token, and speed depends more on the 8-bit tensors.</li>
+  </ul>
+
+  <footer>
+  </footer>
+</div>
+
+<script src="block.js"></script>
+<script src="q4k.js"></script>
+</body>
+</html>
