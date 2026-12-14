@@ -1,0 +1,13 @@
+ffn_(gate|up|down)_exps=q4_K
+ffn_(gate|up|down)_shexp=q8_0
+attn_qkv_gate=q8_0
+ssm_out=q8_0
+attn_(q|k|v|output)\.weight=q8_0
+hc_attn_(down_inject|up)=q8_0
+hc_ffn_(down_inject|up)=bf16
+ssm_beta_alpha=bf16
+indexer\.(q|k)_proj=bf16
+output_hc_(down|up)=bf16
+ple_(key|value)=q8_0
+ple_conv1d=bf16
+per_layer_token_embd=iq4_nl
