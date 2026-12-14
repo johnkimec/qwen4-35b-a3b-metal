@@ -9,3 +9,24 @@ models/
 .venv/
 __pycache__/
 *.pyc
+.ruff_cache/
+.pyright/
+
+# C++ / CMake
+build/
+cmake-build-*/
+compile_commands.json
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# OS / editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Generated references
+refs/

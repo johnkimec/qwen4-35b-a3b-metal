@@ -38,9 +38,9 @@ def dequant_q4k(block: np.ndarray) -> np.ndarray:
     # high nibbles of the SAME bytes. so w0 and w32 share a byte, not w0 and w1.
     q = np.empty(WEIGHTS_PER_BLOCK, dtype=np.float32)
     for c in range(4):
-        chunk = qs[c * 32:(c + 1) * 32]
-        q[c * 64:c * 64 + 32] = chunk & 0x0F
-        q[c * 64 + 32:c * 64 + 64] = chunk >> 4
+        chunk = qs[c * 32 : (c + 1) * 32]
+        q[c * 64 : c * 64 + 32] = chunk & 0x0F
+        q[c * 64 + 32 : c * 64 + 64] = chunk >> 4
 
     # note(johnkimec): w = (d * sc[g]) * q - (dmin * mn[g]), g = i // 32.
     # keep this op order or it won't match bit for bit.
@@ -55,7 +55,9 @@ def main() -> int:
     reader = GGUFReader(GGUF_PATH)
     t = next(t for t in reader.tensors if t.name == TENSOR)
     raw = np.asarray(t.data).reshape(-1)
-    print(f"{TENSOR}: {t.tensor_type.name}, {raw.size:,} bytes = {raw.size // BLOCK_BYTES:,} blocks")
+    print(
+        f"{TENSOR}: {t.tensor_type.name}, {raw.size:,} bytes = {raw.size // BLOCK_BYTES:,} blocks"
+    )
 
     first = raw[:BLOCK_BYTES]
     mine0 = dequant_q4k(first)
@@ -68,9 +70,11 @@ def main() -> int:
         return 1
     print("block 0: MATCH")
 
-    chunk = raw[:N_CHECK * BLOCK_BYTES]
+    chunk = raw[: N_CHECK * BLOCK_BYTES]
     ref = dequantize(chunk, t.tensor_type).reshape(N_CHECK, WEIGHTS_PER_BLOCK)
-    mine = np.stack([dequant_q4k(chunk[i * BLOCK_BYTES:(i + 1) * BLOCK_BYTES]) for i in range(N_CHECK)])
+    mine = np.stack(
+        [dequant_q4k(chunk[i * BLOCK_BYTES : (i + 1) * BLOCK_BYTES]) for i in range(N_CHECK)]
+    )
     bad_blocks = np.flatnonzero((mine != ref).any(axis=1))
     if bad_blocks.size:
         print(f"first {N_CHECK} blocks: MISMATCH in {bad_blocks.size}, first at {bad_blocks[:10]}")

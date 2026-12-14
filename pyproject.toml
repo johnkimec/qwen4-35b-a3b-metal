@@ -9,3 +9,29 @@ dependencies = [
     "torch>=2.15.0",
     "transformers>=5.27.1",
 ]
+
+[dependency-groups]
+dev = [
+    "clang-format==23.1.5",
+    "clang-tidy==23.1.6",
+    "pre-commit==4.7.0",
+    "pyright==1.1.414",
+    "ruff==0.17.7",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests", "background"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.pyright]
+pythonVersion = "3.12"
+venvPath = "."
+venv = ".venv"
+include = ["src", "tests", "background"]
+exclude = [".venv", ".agents", "models", "build", "reference"]
+typeCheckingMode = "standard"
