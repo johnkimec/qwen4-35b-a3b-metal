@@ -198,12 +198,24 @@ if (typeof document !== "undefined") {
     },
   ];
 
+  // ---- click sound: Kenney's "click_002" (CC0), see assets/sounds/LICENSE.md
+  const clickEl = new Audio("../../assets/sounds/click.wav");
+  clickEl.preload = "auto";
+  const NOTE = { next: 1, back: 0.85, pick: 0.7 }; // relative loudness
+  function tick(vol = NOTE.next) {
+    try {
+      const a = clickEl.cloneNode();
+      a.volume = vol;
+      const p = a.play();
+      if (p && p.catch) p.catch(() => {});
+    } catch (e) {}
+  }
   let step = 0;
   const dots = $("#dots");
   STEPS.forEach((_, k) => {
     const d = document.createElement("button");
     d.className = "dot"; d.setAttribute("aria-label", `step ${k + 1}`);
-    d.addEventListener("click", () => go(k));
+    d.addEventListener("click", () => { if (k !== step) tick(k < step ? NOTE.back : NOTE.next); go(k); });
     dots.appendChild(d);
   });
 
@@ -218,6 +230,7 @@ if (typeof document !== "undefined") {
 
   function select(i) {
     selected = i;
+    tick(NOTE.pick);
     if (step < STEPS.length - 1) { go(STEPS.length - 1); return; }
     $("#panel").innerHTML = STEPS[step].panel();
     highlightTrace(i);
@@ -245,11 +258,12 @@ if (typeof document !== "undefined") {
     $("#next").disabled = step === STEPS.length - 1;
   }
 
-  $("#prev").addEventListener("click", () => go(step - 1));
-  $("#next").addEventListener("click", () => go(step + 1));
+  const move = (k) => { if (k >= 0 && k < STEPS.length && k !== step) { tick(k < step ? NOTE.back : NOTE.next); go(k); } };
+  $("#prev").addEventListener("click", () => move(step - 1));
+  $("#next").addEventListener("click", () => move(step + 1));
   document.addEventListener("keydown", (e) => {
-    if (e.key === "ArrowRight") go(step + 1);
-    if (e.key === "ArrowLeft") go(step - 1);
+    if (e.key === "ArrowRight") move(step + 1);
+    if (e.key === "ArrowLeft") move(step - 1);
   });
   go(0);
 }
