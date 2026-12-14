@@ -93,7 +93,7 @@ if (typeof document !== "undefined") {
   const fp16Panel = (name, f, i) => {
     const bits = bin(f.bits, 16);
     return `
-      <div class="row mono">bytes ${i}–${i + 1}: <b>0x${hex(B[i])} 0x${hex(B[i + 1])}</b> (little-endian, so read as 0x${hex(B[i + 1])}${hex(B[i])})</div>
+      <div class="row mono">bytes ${i}-${i + 1}: <b>0x${hex(B[i])} 0x${hex(B[i + 1])}</b> (little-endian, so read as 0x${hex(B[i + 1])}${hex(B[i])})</div>
       <div class="bits16">
         <span class="bit s">${bits[0]}</span>
         ${[...bits.slice(1, 6)].map((x) => `<span class="bit e">${x}</span>`).join("")}
@@ -118,8 +118,7 @@ if (typeof document !== "undefined") {
       <div class="row mono">q = ${s.high ? `0x${hex(b)} >> 4` : `0x${hex(b)} & 0x0F`} = ${bin(U.q[i], 4)} = <b class="green">${U.q[i]}</b></div>
       <div class="row mono">A<sub>${s.g}</sub> = d × sc<sub>${s.g}</sub> = ${U.d.value.toPrecision(5)} × ${U.sc[s.g]} = ${U.A[s.g].toPrecision(6)}</div>
       <div class="row mono">B<sub>${s.g}</sub> = dmin × m<sub>${s.g}</sub> = ${U.dmin.value.toPrecision(5)} × ${U.mn[s.g]} = ${U.M[s.g].toPrecision(6)}</div>
-      <div class="big mono">w${i} = A·q − B = ${U.A[s.g].toPrecision(6)}×${U.q[i]} − ${U.M[s.g].toPrecision(6)} = <span class="red">${U.w[i].toPrecision(6)}</span></div>
-      <div class="row muted">gguf-py says ${f32(BLK.ref[i]).toPrecision(6)} ${U.w[i] === f32(BLK.ref[i]) ? "✓ identical" : "✗ differs"}</div>`;
+      <div class="big mono">w${i} = A·q − B = ${U.A[s.g].toPrecision(6)}×${U.q[i]} − ${U.M[s.g].toPrecision(6)} = <span class="red">${U.w[i].toPrecision(6)}</span></div>`;
   }
 
   // ---- steps. hl(i) -> classes for byte i; filled = weights shown
@@ -153,8 +152,8 @@ if (typeof document !== "undefined") {
       hl: (i) => (i >= 2 && i < 4 ? "tint on" : "dim"), filled: 0, panel: () => fp16Panel("dmin", U.dmin, 2),
     },
     {
-      t: "Scales and mins 0–3",
-      p: `16 six-bit numbers need 96 bits = 12 bytes, so they're packed. The easy half: the low 6 bits of scale bytes 0–3 are sc<sub>0–3</sub>, and the low 6 bits of bytes 4–7 are m<sub>0–3</sub>.`,
+      t: "Scales and mins 0-3",
+      p: `16 six-bit numbers need 96 bits = 12 bytes, so they're packed. The easy half is the low 6 bits of scale bytes 0-3 give sc<sub>0-3</sub>, and the low 6 bits of bytes 4-7 give m<sub>0-3</sub>.`,
       hl: (i) => (i >= 4 && i < 12 ? "tint on" : "dim"), filled: 0,
       panel: () => `
         ${[0, 1, 2, 3, 4, 5, 6, 7].map((k) => `<div class="bitline mono"><span class="lab">S${k}</span>${bitRow(B[4 + k], (bit) => (bit >= 6 ? "spare" : k < 4 ? "b6" : "v6"))}<span class="arrow">→ ${k < 4 ? `sc${k}` : `m${k - 4}`} = ${B[4 + k] & 63}</span></div>`).join("")}
@@ -162,8 +161,8 @@ if (typeof document !== "undefined") {
         ${scTable(4)}`,
     },
     {
-      t: "Scales and mins 4–7",
-      p: `The other half is spread out: the low 4 bits come from a nibble of bytes 8–11, and the high 2 bits are the spare top bits of bytes 0–7.`,
+      t: "Scales and mins 4-7",
+      p: `The other half is spread out: the low 4 bits come from a nibble of bytes 8-11, and the high 2 bits are the spare top bits of bytes 0-7.`,
       hl: (i) => (i >= 4 && i < 16 ? "tint on" : "dim"), filled: 0,
       panel: () => `
         ${[4, 5, 6, 7].map((j) => {
@@ -175,26 +174,26 @@ if (typeof document !== "undefined") {
     },
     {
       t: "One scale and one min per 32 weights",
-      p: `Multiply out once per sub-block: A<sub>j</sub> = d × sc<sub>j</sub> and B<sub>j</sub> = dmin × m<sub>j</sub>. That's all the float setup there is.`,
+      p: `Multiply out once per sub-block: A<sub>j</sub> = d × sc<sub>j</sub> and B<sub>j</sub> = dmin × m<sub>j</sub>.`,
       hl: (i) => (i < 16 ? "tint on" : "dim"), filled: 0, panel: () => scTable(8, true),
     },
     {
-      t: "Low nibbles → w0 … w31",
-      p: `Now the weights. Take the first 32 bytes of qs and keep only the low nibble of each (<code>q &amp; 0x0F</code>). That gives 32 integers 0–15: all of sub-block 0.`,
+      t: "Low nibbles: w0 to w31",
+      p: `Now the weights. Take the first 32 bytes of qs and keep only the low nibble of each (<code>q &amp; 0x0F</code>). That gives 32 integers from 0 to 15, which is all of sub-block 0.`,
       hl: (i) => (i >= 16 && i < 48 ? "tint on lo-on" : "dim"), filled: 32,
       panel: () => `<div class="row mono">q = byte &amp; 0x0F</div><div class="row mono">w = A<sub>0</sub>·q − B<sub>0</sub></div>${tracePanel(selected = 5)}`,
     },
     {
-      t: "High nibbles → w32 … w63",
-      p: `Same 32 bytes, now the high nibbles (<code>q &gt;&gt; 4</code>). These are w32–w63, sub-block 1. So one byte holds two weights that are <b>32 apart</b>, not neighbours: one mask and one shift each give a whole sub-block that shares a scale.`,
+      t: "High nibbles: w32 to w63",
+      p: `Same 32 bytes, now the high nibbles (<code>q &gt;&gt; 4</code>). These are w32-w63, sub-block 1. So each byte holds two weights 32 apart. One mask and one shift each give you a whole sub-block that shares a scale.`,
       hl: (i) => (i >= 16 && i < 48 ? "tint on hi-on" : "dim"), filled: 64,
       panel: () => `<div class="row mono">q = byte &gt;&gt; 4</div><div class="row mono">w = A<sub>1</sub>·q − B<sub>1</sub></div>${tracePanel(selected = 37)}`,
     },
     {
       t: "All 256 weights",
-      p: `Repeat for the other three 32-byte chunks and the block is done. <b>Click any weight</b> to trace it back to its byte, nibble and scales.`,
+      p: `Repeat for the other three 32-byte chunks and the block is done. Click any weight to trace it back to its byte, nibble and scales.`,
       hl: () => "tint", filled: 256,
-      panel: () => `<div class="big">${exact} / 256 weights <span class="${exact === 256 ? "green" : "red"}">bit-identical</span> to gguf-py's dequantize</div>${tracePanel(selected)}`,
+      panel: () => `<div class="big">${exact} of 256 weights <span class="${exact === 256 ? "green" : "red"}">match</span> llama.cpp's own unpacking exactly</div>${tracePanel(selected)}`,
     },
   ];
 

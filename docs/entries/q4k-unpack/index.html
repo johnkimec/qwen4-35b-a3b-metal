@@ -84,7 +84,7 @@
   <div class="meta">Dec 13, 2026</div>
 
   <p>The routed experts in Qwen4-35B-A3B's GGUF are stored as <code>Q4_K</code>: 4-bit weights in blocks of 256, with a
-  two-level set of scales. Yup, I know. <code>Q4_K</code> has been around for a while. I just never took time to understand it! Oh well, better late than never.</p>
+  two-level set of scales. Yup, I know. <code>Q4_K</code> has been around for a while. I just never took the time to understand it. Oh well, better late than never.</p>
 
   <p>Below is one real block from the model file. Step through it with the buttons or the arrow keys.</p>
 </div>
@@ -116,10 +116,10 @@
 <div class="wrap">
   <h2>What I took away</h2>
   <ul>
-    <li><b>Two floats per 256 weights.</b> <code>d</code> and <code>dmin</code> are the only real numbers; everything else is a small integer.</li>
-    <li><b>Unpacking costs about one FMA per weight</b> (<code>w = A·q − B</code>). That's nearly free, because decode is waiting on memory anyway.</li>
-    <li><b>In this model, 4-bit mostly saves memory, not time.</b> All 256 experts have to sit in RAM, but each token only reads 8 of them.
-    So the experts are only ~17% of the bytes read per token, and speed depends more on the 8-bit tensors.</li>
+    <li>There are only two real floats per 256 weights, <code>d</code> and <code>dmin</code>. Everything else is a small integer.</li>
+    <li>Unpacking is about one FMA per weight (<code>w = A·q - B</code>). That's basically free, since decode spends its time waiting on memory.</li>
+    <li>In this model, 4-bit mostly saves memory. All 256 experts have to sit in RAM, but each token only reads 8 of them,
+    so experts are only about 17% of the bytes read per token. Speed depends more on the 8-bit tensors.</li>
   </ul>
 
   <footer>
