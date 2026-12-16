@@ -17,4 +17,4 @@ repos:
         name: clang-format --dry-run --Werror
         entry: scripts/hooks/clang-format-check.sh
         language: system
-        files: ^(src|tests)/.*\.(cpp|cc|cxx|h|hpp|hh|mm)$
+        files: ^(src|tests|tools)/.*\.(cpp|cc|cxx|h|hpp|hh|mm)$
