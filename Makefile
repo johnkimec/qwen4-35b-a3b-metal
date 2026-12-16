@@ -3,7 +3,7 @@ BUILD_DIR := build/debug
 PYTHON_DIRS := src tests background
 
 .PHONY: check format-check lint typecheck build format lint-fix \
-	format-check-python format-check-cpp lint-python lint-cpp release hf-check
+	format-check-python format-check-cpp lint-python lint-cpp release clean hf-check
 
 check: format-check lint typecheck
 
@@ -21,6 +21,13 @@ build:
 release:
 	cmake --preset release
 	cmake --build --preset release
+
+clean:
+	@for preset in debug release; do \
+	  if [ -f build/$$preset/CMakeCache.txt ]; then \
+	    cmake --build --preset $$preset --target clean; \
+	  fi; \
+	done
 
 format-check-python:
 	$(UV) ruff format --check $(PYTHON_DIRS)
