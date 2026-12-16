@@ -1,16 +1,44 @@
-cmake_minimum_required(VERSION 3.20)
-project(qwen4_metal LANGUAGES CXX)
+cmake_minimum_required(VERSION 3.25)
+project(qwen4_metal LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-if(MSVC)
-  add_compile_options(/W4 /WX)
-else()
-  add_compile_options(-Wall -Wextra -Wpedantic -Werror)
+if(NOT APPLE)
+  message(FATAL_ERROR "qwen4_metal needs macOS (Metal)")
 endif()
+# The shell sets CXX=g++-15. metal-cpp needs clang (blocks, Objective-C runtime).
+# Use the presets (cmake --preset debug|release) or CC=clang CXX=clang++.
+if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  message(FATAL_ERROR "use clang, not ${CMAKE_CXX_COMPILER_ID}: cmake --preset debug, "
+                      "or CC=clang CXX=clang++ cmake ...")
+endif()
+
+add_compile_options(-Wall -Wextra -Wpedantic -Werror)
+
+option(QWEN4_ASAN "Build with AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
+if(QWEN4_ASAN)
+  add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=undefined
+                      -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=address,undefined)
+endif()
+
+# metal-cpp: Apple's header-only C++ wrapper for Metal, pinned to a release tag.
+include(FetchContent)
+set(METAL_CPP_TAG "release/metal-cpp_macOS26.4_iOS26.4" CACHE STRING "apple/metal-cpp git tag")
+FetchContent_Declare(metal_cpp
+  GIT_REPOSITORY https://github.com/apple/metal-cpp.git
+  GIT_TAG ${METAL_CPP_TAG}
+  GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(metal_cpp)
+
+add_library(metal_cpp INTERFACE)
+# SYSTEM: no -Wpedantic/-Werror or clang-tidy findings from Apple's headers.
+target_include_directories(metal_cpp SYSTEM INTERFACE "${metal_cpp_SOURCE_DIR}")
+target_link_libraries(metal_cpp INTERFACE "-framework Foundation" "-framework Metal")
 
 file(GLOB_RECURSE qwen4_sources CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
@@ -18,22 +46,23 @@ file(GLOB_RECURSE qwen4_sources CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cxx"
 )
 
-if(qwen4_sources)
-  add_library(qwen4 ${qwen4_sources})
-  target_include_directories(qwen4 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-endif()
+add_library(qwen4 ${qwen4_sources})
+target_include_directories(qwen4 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(qwen4 PUBLIC metal_cpp)
+# Kernels are compiled at runtime from src/kernels/*.metal (no Xcode metal toolchain needed).
+target_compile_definitions(qwen4 PUBLIC
+  QWEN4_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src/kernels")
 
-file(GLOB_RECURSE qwen4_tests CONFIGURE_DEPENDS
+# One executable per .cpp file in tools/ and tests/.
+file(GLOB qwen4_tools CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/tools/*.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cc"
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cxx"
 )
 
-foreach(test_src IN LISTS qwen4_tests)
-  cmake_path(GET test_src STEM test_name)
-  add_executable("${test_name}" "${test_src}")
-  target_include_directories("${test_name}" PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-  if(TARGET qwen4)
-    target_link_libraries("${test_name}" PRIVATE qwen4)
-  endif()
+foreach(tool_src IN LISTS qwen4_tools)
+  cmake_path(GET tool_src STEM tool_name)
+  add_executable("${tool_name}" "${tool_src}")
+  target_link_libraries("${tool_name}" PRIVATE qwen4)
 endforeach()
