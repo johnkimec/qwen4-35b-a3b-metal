@@ -14,8 +14,8 @@ endif()
 if(NOT APPLE)
   message(FATAL_ERROR "qwen4_metal needs macOS (Metal)")
 endif()
-# The shell sets CXX=g++-15. metal-cpp needs clang (blocks, Objective-C runtime).
-# Use the presets (cmake --preset debug|release) or CC=clang CXX=clang++.
+# note(johnkimec): the shell sets CXX=g++-15. metal-cpp needs clang (blocks, objc runtime).
+# use the presets (cmake --preset debug|release) or CC=clang CXX=clang++.
 if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   message(FATAL_ERROR "use clang, not ${CMAKE_CXX_COMPILER_ID}: cmake --preset debug, "
                       "or CC=clang CXX=clang++ cmake ...")
@@ -41,7 +41,7 @@ FetchContent_Declare(metal_cpp
 FetchContent_MakeAvailable(metal_cpp)
 
 add_library(metal_cpp INTERFACE)
-# SYSTEM: no -Wpedantic/-Werror or clang-tidy findings from Apple's headers.
+# note(johnkimec): SYSTEM, so Apple's headers raise no -Wpedantic/-Werror or clang-tidy findings.
 target_include_directories(metal_cpp SYSTEM INTERFACE "${metal_cpp_SOURCE_DIR}")
 target_link_libraries(metal_cpp INTERFACE "-framework Foundation" "-framework Metal")
 
@@ -54,7 +54,7 @@ file(GLOB_RECURSE qwen4_sources CONFIGURE_DEPENDS
 add_library(qwen4 ${qwen4_sources})
 target_include_directories(qwen4 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(qwen4 PUBLIC metal_cpp)
-# Kernels are compiled at runtime from src/kernels/*.metal (no Xcode metal toolchain needed).
+# note(johnkimec): kernels compile at runtime from src/kernels/*.metal, so no Xcode metal toolchain.
 target_compile_definitions(qwen4 PUBLIC
   QWEN4_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src/kernels")
 

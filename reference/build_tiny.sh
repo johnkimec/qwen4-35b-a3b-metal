@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# note(johnkimec): HF tiny model -> BF16 GGUF -> Q4_K_M GGUF, same pipeline as the real file.
-# run reference/make_tiny.py first. LLAMA_CPP overrides the llama.cpp checkout path.
+# HF tiny model -> BF16 GGUF -> Q4_K_M GGUF, same pipeline as the real file.
+# Run reference/make_tiny.py first. LLAMA_CPP overrides the llama.cpp checkout path.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -24,6 +24,6 @@ grep -E "^ +[0-9]+:" "$TINY/tiny-Q4_K_M.dump.txt" \
     | awk -F'|' '{t=$3; n=$4; gsub(/ /,"",t); gsub(/ /,"",n); sub(/^blk\.[0-9]+\./,"",n); print n, t}' | sort -u
 
 # note(johnkimec): smoke test. random weights -> gibberish, that's fine, it just has to run.
-# -no-cnv is llama-completion only. llama-cli is always a chat; -st exits after the one -p turn.
+# -no-cnv is llama-completion only. llama-cli is always a chat. -st exits after the one -p turn.
 # -c 512: the GGUF advertises 1048576, which this check does not need.
 "$LLAMA/build/bin/llama-cli" -m "$TINY/tiny-Q4_K_M.gguf" -p "Hello" -n 16 --temp 0 -st -c 512

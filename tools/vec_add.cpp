@@ -26,8 +26,8 @@ int run() {
     }
     MTL::CommandQueue *queue = device->newCommandQueue();
 
-    // CPU and GPU use the same memory, so the CPU fills and checks the buffers
-    // through contents() and nothing is copied.
+    // note(johnkimec): CPU and GPU use the same memory, so the CPU fills and checks the
+    // buffers through contents() and nothing is copied.
     const std::uint32_t n = 1U << 24U; // 16M floats, 64 MB per buffer
     const std::size_t bytes = std::size_t{n} * sizeof(float);
     MTL::Buffer *a = device->newBuffer(bytes, MTL::ResourceStorageModeShared);
@@ -55,7 +55,7 @@ int run() {
         enc->dispatchThreads(MTL::Size(n, 1, 1), MTL::Size(tg, 1, 1)); // n threads, tg per group
     };
 
-    // Check one float add rounds the same way on CPU and GPU. Compare exactly.
+    // note(johnkimec): one float add rounds the same way on CPU and GPU, so compare exactly.
     if (qwen4::run(queue, encode) < 0) {
         return 1;
     }
@@ -95,7 +95,7 @@ int run() {
 
 } // namespace
 
-// Constructing the std::string arguments can throw, and main must not.
+// note(johnkimec): constructing the std::string arguments can throw, and main must not.
 int main() {
     try {
         return run();

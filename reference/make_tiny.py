@@ -21,7 +21,7 @@ SHRINK = {
     "num_hidden_layers": 4,         # one 3 DeltaNet + 1 QSA cycle
     "num_experts": 16,              # real 256, top-8 unchanged
     "ngram_vocab_size_base": 4096,  # real ~10M rows per head -> ~67K rows total
-    "split_ngram_parts": 1,         # one shard; the converter expects exactly this many
+    "split_ngram_parts": 1,         # one shard: the converter expects exactly this many
     "num_mtp_layers": 0,
     "mtp_layer_types": None,
 }

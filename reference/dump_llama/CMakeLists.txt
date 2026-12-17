@@ -1,4 +1,4 @@
-# note(johnkimec): builds dump_llama against the same llama.cpp checkout the baseline used.
+# Builds dump_llama against the same llama.cpp checkout the baseline used.
 # cmake -S reference/dump_llama -B build/dump_llama -DCMAKE_BUILD_TYPE=Release
 #   (CC=clang CXX=clang++ because the shell sets CXX=g++-15)
 cmake_minimum_required(VERSION 3.21)

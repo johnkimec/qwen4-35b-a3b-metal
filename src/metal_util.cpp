@@ -36,8 +36,8 @@ NS::String *ns(const char *s) { return NS::String::string(s, NS::UTF8StringEncod
 
 MTL::ComputePipelineState *make_pipeline(MTL::Device *device, const std::string &file,
                                          const std::string &kernel) {
-    // QWEN4_KERNEL_DIR comes from CMake: src/kernels. Read at runtime, so editing a
-    // .metal file needs no rebuild.
+    // note(johnkimec): QWEN4_KERNEL_DIR comes from CMake: src/kernels. read at runtime, so
+    // editing a .metal file needs no rebuild.
     const std::string path = std::string(QWEN4_KERNEL_DIR) + "/" + file;
     const std::string source = read_file(path);
     if (source.empty()) {
@@ -62,15 +62,15 @@ MTL::ComputePipelineState *make_pipeline(MTL::Device *device, const std::string 
     if (pso == nullptr) {
         die(("building the " + kernel + " pipeline").c_str(), err);
     }
-    // The pipeline keeps what it needs so the library and function can be released.
+    // note(johnkimec): the pipeline keeps what it needs, so the library and function can go.
     fn->release();
     lib->release();
     return pso;
 }
 
 double run(MTL::CommandQueue *queue, const Encode &encode) {
-    // commandBuffer() and computeCommandEncoder() are autoreleased, so each run gets its own
-    // pool. Without it they pile up across runs.
+    // note(johnkimec): commandBuffer() and computeCommandEncoder() are autoreleased, so each
+    // run gets its own pool. without it they pile up across runs.
     NS::AutoreleasePool *pool = NS::AutoreleasePool::alloc()->init();
     MTL::CommandBuffer *cb = queue->commandBuffer();
     MTL::ComputeCommandEncoder *enc = cb->computeCommandEncoder();

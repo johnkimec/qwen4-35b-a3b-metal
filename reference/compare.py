@@ -32,7 +32,7 @@ def experts(d: Path, step: int, layer: int) -> np.ndarray | None:
 
 
 def routing_diffs(a_dir: Path, b_dir: Path, step: int, k: int) -> list[str] | None:
-    """One line per layer whose top-k experts differ; None if router logits are missing."""
+    """One line per layer whose top-k experts differ. None if router logits are missing."""
     out: list[str] = []
     layer = 0
     while (ra := experts(a_dir, step, layer)) is not None:

@@ -12,14 +12,14 @@
 namespace qwen4 {
 
 // Prints "what: <error description>" to stderr and returns 1, so `return die(...)` ends main.
-// Error paths just exit: the OS frees everything, so they release nothing.
+// note(johnkimec): error paths just exit. the OS frees everything, so they release nothing.
 int die(const char *what, const NS::Error *err = nullptr);
 
 // An NS::String from a C string. Autoreleased: needs a pool around it.
 NS::String *ns(const char *s);
 
 // Reads src/kernels/<file>, compiles it, and builds the pipeline for the kernel function `kernel`.
-// `kernel`. Returns nullptr after printing why. The caller owns the pipeline: release() it.
+// Returns nullptr after printing why. The caller owns the pipeline: release() it.
 MTL::ComputePipelineState *make_pipeline(MTL::Device *device, const std::string &file,
                                          const std::string &kernel);
 
