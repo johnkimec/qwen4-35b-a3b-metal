@@ -1,0 +1,117 @@
+// GGUF reader: mmap the file, parse the header, metadata and tensor table. CAR-7.
+// No copies: tensor data stays in the mapping, and a tensor is an offset into it.
+//
+// Layout (v3, little endian):
+//   "GGUF", u32 version, u64 n_tensors, u64 n_kv
+//   n_kv x {string key, u32 value_type, value}
+//   n_tensors x {string name, u32 n_dims, u64 ne[n_dims], u32 ggml_type, u64 offset}
+//   padding to general.alignment (default 32), then tensor data. Offsets count from there.
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+namespace qwen4::gguf {
+
+// ggml type ids as stored in the file (ggml.h). Only types with a known block size are listed.
+// note(johnkimec): u32 like the file, so any id read from it can be held and reported.
+enum class Type : std::uint32_t { // NOLINT(performance-enum-size)
+    F32 = 0,
+    F16 = 1,
+    Q4_0 = 2,
+    Q4_1 = 3,
+    Q5_0 = 6,
+    Q5_1 = 7,
+    Q8_0 = 8,
+    Q8_1 = 9,
+    Q2_K = 10,
+    Q3_K = 11,
+    Q4_K = 12,
+    Q5_K = 13,
+    Q6_K = 14,
+    Q8_K = 15,
+    IQ4_NL = 20,
+    IQ4_XS = 23,
+    I8 = 24,
+    I16 = 25,
+    I32 = 26,
+    I64 = 27,
+    F64 = 28,
+    BF16 = 30,
+};
+
+struct TypeInfo {
+    std::string_view name;
+    std::uint32_t block_elems; // elements per block, 1 for plain types
+    std::uint32_t block_bytes; // bytes per block
+};
+
+// nullopt for a type id not listed above.
+std::optional<TypeInfo> type_info(Type t);
+// "?" for a type id not listed above.
+std::string_view type_name(Type t);
+
+struct Tensor {
+    std::string name;
+    Type type = Type::F32;
+    std::uint32_t n_dims = 0;
+    std::array<std::uint64_t, 4> ne{1, 1, 1, 1}; // ne[0] is the contiguous (fastest) dim
+    std::uint64_t offset = 0;                    // from the start of the file
+    std::uint64_t nbytes = 0;
+};
+
+struct Array {
+    std::uint32_t elem_type = 0; // GGUF value type of the elements
+    std::uint64_t count = 0;
+};
+
+// note(johnkimec): arrays keep only their type and length. the 248K-token vocab is not needed
+// yet, and copying it would cost time on every load.
+using Value = std::variant<std::uint64_t, std::int64_t, double, bool, std::string, Array>;
+
+std::string to_string(const Value &v);
+
+// A read-only mmap of a whole file. Move-only, unmaps on destruction.
+class Mapping {
+  public:
+    Mapping() = default;
+    explicit Mapping(const std::string &path);
+    ~Mapping();
+    Mapping(Mapping &&other) noexcept;
+    Mapping &operator=(Mapping &&other) noexcept;
+    Mapping(const Mapping &) = delete;
+    Mapping &operator=(const Mapping &) = delete;
+
+    [[nodiscard]] const std::uint8_t *data() const noexcept { return data_; }
+    [[nodiscard]] std::uint64_t size() const noexcept { return size_; }
+
+  private:
+    const std::uint8_t *data_ = nullptr;
+    std::uint64_t size_ = 0;
+};
+
+struct File {
+    std::string path;
+    Mapping map;
+    std::uint32_t version = 0;
+    std::uint32_t alignment = 32;
+    std::uint64_t data_offset = 0; // where tensor data starts
+    std::map<std::string, Value> kv;
+    std::vector<Tensor> tensors; // file order
+
+    // mmap + parse + check that every tensor is aligned, inside the file and not overlapping.
+    // Throws std::runtime_error on a bad or unsupported file.
+    static File open(const std::string &path);
+
+    [[nodiscard]] const Tensor *find(std::string_view name) const;
+    [[nodiscard]] std::optional<std::string> get_string(const std::string &key) const;
+    [[nodiscard]] std::optional<std::uint64_t> get_uint(const std::string &key) const;
+};
+
+} // namespace qwen4::gguf
