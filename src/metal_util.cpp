@@ -1,0 +1,114 @@
+#include "metal_util.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <vector>
+
+namespace qwen4 {
+
+namespace {
+
+std::string read_file(const std::string &path) {
+    std::ifstream f(path);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+double median(std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    const std::size_t n = v.size();
+    return n % 2 == 1 ? v[n / 2] : 0.5 * (v[(n / 2) - 1] + v[n / 2]);
+}
+
+} // namespace
+
+int die(const char *what, const NS::Error *err) {
+    std::fprintf(stderr, "%s%s%s\n", what, err != nullptr ? ": " : "",
+                 err != nullptr ? err->localizedDescription()->utf8String() : "");
+    return 1;
+}
+
+NS::String *ns(const char *s) { return NS::String::string(s, NS::UTF8StringEncoding); }
+
+MTL::ComputePipelineState *make_pipeline(MTL::Device *device, const std::string &file,
+                                         const std::string &kernel) {
+    // QWEN4_KERNEL_DIR comes from CMake: src/kernels. Read at runtime, so editing a
+    // .metal file needs no rebuild.
+    const std::string path = std::string(QWEN4_KERNEL_DIR) + "/" + file;
+    const std::string source = read_file(path);
+    if (source.empty()) {
+        die(("cannot read " + path).c_str());
+        return nullptr;
+    }
+
+    // Metal source -> library (compiled now) -> function -> pipeline.
+    NS::Error *err = nullptr;
+    MTL::Library *lib = device->newLibrary(ns(source.c_str()), nullptr, &err);
+    if (lib == nullptr) {
+        die(("compiling " + file).c_str(), err);
+        return nullptr;
+    }
+    MTL::Function *fn = lib->newFunction(ns(kernel.c_str()));
+    if (fn == nullptr) {
+        die(("no kernel " + kernel + " in " + file).c_str());
+        lib->release();
+        return nullptr;
+    }
+    MTL::ComputePipelineState *pso = device->newComputePipelineState(fn, &err);
+    if (pso == nullptr) {
+        die(("building the " + kernel + " pipeline").c_str(), err);
+    }
+    // The pipeline keeps what it needs so the library and function can be released.
+    fn->release();
+    lib->release();
+    return pso;
+}
+
+double run(MTL::CommandQueue *queue, const Encode &encode) {
+    // commandBuffer() and computeCommandEncoder() are autoreleased, so each run gets its own
+    // pool. Without it they pile up across runs.
+    NS::AutoreleasePool *pool = NS::AutoreleasePool::alloc()->init();
+    MTL::CommandBuffer *cb = queue->commandBuffer();
+    MTL::ComputeCommandEncoder *enc = cb->computeCommandEncoder();
+    encode(enc);
+    enc->endEncoding();
+    cb->commit();
+    cb->waitUntilCompleted();
+    const bool ok = cb->status() == MTL::CommandBufferStatusCompleted;
+    if (!ok) {
+        die("command buffer failed", cb->error());
+    }
+    const double ms = (cb->GPUEndTime() - cb->GPUStartTime()) * 1e3;
+    pool->release();
+    return ok ? ms : -1.0;
+}
+
+std::optional<Timing> time_runs(MTL::CommandQueue *queue, const Encode &encode,
+                                const TimingOpts &opts) {
+    std::vector<double> gpu_ms;
+    std::vector<double> host_ms;
+    for (int i = 0; i < opts.warmup + opts.iters; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const double g = run(queue, encode);
+        const std::chrono::duration<double, std::milli> host =
+            std::chrono::steady_clock::now() - t0;
+        if (g < 0) {
+            return std::nullopt;
+        }
+        if (i >= opts.warmup) {
+            gpu_ms.push_back(g);
+            host_ms.push_back(host.count());
+        }
+    }
+    if (gpu_ms.empty()) {
+        return std::nullopt;
+    }
+    return Timing{median(gpu_ms), *std::min_element(gpu_ms.begin(), gpu_ms.end()),
+                  *std::max_element(gpu_ms.begin(), gpu_ms.end()), median(host_ms)};
+}
+
+} // namespace qwen4
