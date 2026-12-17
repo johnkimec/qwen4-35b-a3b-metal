@@ -1,6 +1,6 @@
 // Read bandwidth: how many GB/s a plain streaming read reaches on this GPU. CAR-7.
-// Sweeps buffer size x thread count, checks that the GPU read every byte, and prints the best
-// result as a % of the 400 GB/s spec.
+// Two read patterns x buffer size x thread count. Checks that the GPU read every byte, and prints
+// the best result as a % of the 400 GB/s spec.
 
 #include "metal_util.h"
 
@@ -43,9 +43,20 @@ std::uint32_t cpu_xor(const std::uint8_t *p, std::uint64_t bytes) {
     return static_cast<std::uint32_t>(acc ^ (acc >> 32U));
 }
 
+struct Kernel {
+    const char *name;
+    MTL::ComputePipelineState *pso;
+};
+
 struct Pass {
     std::uint64_t bytes;
     std::uint32_t threads;
+};
+
+struct Best {
+    double gbs = 0;
+    const char *kernel = "";
+    Pass pass{0, 0};
 };
 
 int run_bandwidth() {
@@ -57,9 +68,14 @@ int run_bandwidth() {
     }
     std::printf("device: %s\n", device->name()->utf8String());
 
-    MTL::ComputePipelineState *pso = qwen4::make_pipeline(device, "read_bw.metal", "read_bw");
-    if (pso == nullptr) {
-        return 1;
+    const std::vector<Kernel> kernels = {
+        {"read_bw", qwen4::make_pipeline(device, "read_bw.metal", "read_bw")},
+        {"read_bw_block", qwen4::make_pipeline(device, "read_bw.metal", "read_bw_block")},
+    };
+    for (const Kernel &k : kernels) {
+        if (k.pso == nullptr) {
+            return 1;
+        }
     }
     MTL::CommandQueue *queue = device->newCommandQueue();
 
@@ -73,76 +89,84 @@ int run_bandwidth() {
     std::printf("filling %.1f GB...\n", static_cast<double>(kMaxBytes) / 1e9);
     fill(bytes, kMaxBytes);
 
-    const NS::UInteger tg = std::min<NS::UInteger>(pso->maxTotalThreadsPerThreadgroup(), 1024);
-    const auto encode_for = [&](Pass p) -> qwen4::Encode {
+    // note(johnkimec): every run reads the next slice of the 4 GB buffer, so nothing it reads is
+    // still in the 48 MB system-level cache from the run before. every cell is a DRAM number.
+    std::uint64_t run_count = 0;
+    const auto encode_for = [&](const Kernel &k, Pass p) -> qwen4::Encode {
         const std::uint64_t n16 = p.bytes / 16;
-        return [=](MTL::ComputeCommandEncoder *enc) {
-            enc->setComputePipelineState(pso);
-            enc->setBuffer(src, 0, 0);
+        const std::uint64_t slices = kMaxBytes / p.bytes;
+        const NS::UInteger tg =
+            std::min<NS::UInteger>(k.pso->maxTotalThreadsPerThreadgroup(), 1024);
+        return [=, &run_count](MTL::ComputeCommandEncoder *enc) {
+            const std::uint64_t offset = (run_count++ % slices) * p.bytes;
+            enc->setComputePipelineState(k.pso);
+            enc->setBuffer(src, offset, 0);
             enc->setBuffer(out, 0, 1);
             enc->setBytes(&n16, sizeof(n16), 2);
             enc->dispatchThreads(MTL::Size(p.threads, 1, 1), MTL::Size(tg, 1, 1));
         };
     };
 
-    // Check: the whole buffer, GPU fold vs CPU fold.
-    const Pass check{kMaxBytes, 1U << 18U};
-    if (qwen4::run(queue, encode_for(check)) < 0) {
-        return 1;
-    }
-    const auto *words = static_cast<const std::uint32_t *>(out->contents());
-    std::uint32_t gpu = 0;
-    for (std::uint32_t i = 0; i < check.threads; ++i) {
-        gpu ^= words[i];
-    }
+    // Check each kernel on the whole buffer: GPU fold vs CPU fold.
     const std::uint32_t cpu = cpu_xor(bytes, kMaxBytes);
-    if (gpu != cpu) {
-        std::fprintf(stderr, "xor check failed: gpu %08x, cpu %08x\n", gpu, cpu);
-        return 1;
+    const auto *words = static_cast<const std::uint32_t *>(out->contents());
+    for (const Kernel &k : kernels) {
+        const Pass check{kMaxBytes, 1U << 18U};
+        if (qwen4::run(queue, encode_for(k, check)) < 0) {
+            return 1;
+        }
+        std::uint32_t gpu = 0;
+        for (std::uint32_t i = 0; i < check.threads; ++i) {
+            gpu ^= words[i];
+        }
+        if (gpu != cpu) {
+            std::fprintf(stderr, "%s: xor check failed, gpu %08x, cpu %08x\n", k.name, gpu, cpu);
+            return 1;
+        }
     }
-    std::printf("check: gpu and cpu xor match (%08x)\n\n", cpu);
+    std::printf("check: both kernels read every byte (xor %08x)\n", cpu);
 
-    // note(johnkimec): sizes up to 256 MB partly fit in the 48 MB system-level cache and can beat
-    // DRAM. only 1 GB and up counts as the real number.
     const std::vector<std::uint64_t> sizes = {16 * kMB, 64 * kMB, 256 * kMB, 1024 * kMB, kMaxBytes};
     const std::vector<std::uint32_t> grids = {1U << 14U, 1U << 16U, 1U << 18U, kMaxThreads};
 
-    std::printf("GB/s, median of 20\n%10s", "size");
-    for (const std::uint32_t g : grids) {
-        std::printf("%9uK thr", g >> 10U);
-    }
-    std::printf("\n");
-
-    double best = 0;
-    Pass best_pass{0, 0};
-    for (const std::uint64_t size : sizes) {
-        std::printf("%7.0f MB", static_cast<double>(size) / static_cast<double>(kMB));
+    Best best;
+    for (const Kernel &k : kernels) {
+        std::printf("\n%s, GB/s, median of 20\n%10s", k.name, "size");
         for (const std::uint32_t g : grids) {
-            const Pass p{size, g};
-            const auto t = qwen4::time_runs(queue, encode_for(p));
-            if (!t) {
-                return 1;
-            }
-            const double gbs = static_cast<double>(size) / 1e9 / (t->gpu_median_ms / 1e3);
-            std::printf("%13.1f", gbs);
-            if (size >= 1024 * kMB && gbs > best) {
-                best = gbs;
-                best_pass = p;
-            }
+            std::printf("%9uK thr", g >> 10U);
         }
         std::printf("\n");
+        for (const std::uint64_t size : sizes) {
+            std::printf("%7.0f MB", static_cast<double>(size) / static_cast<double>(kMB));
+            for (const std::uint32_t g : grids) {
+                const Pass p{size, g};
+                const auto t = qwen4::time_runs(queue, encode_for(k, p));
+                if (!t) {
+                    return 1;
+                }
+                const double gbs = static_cast<double>(size) / 1e9 / (t->gpu_median_ms / 1e3);
+                std::printf("%13.1f", gbs);
+                if (gbs > best.gbs) {
+                    best = {gbs, k.name, p};
+                }
+            }
+            std::printf("\n");
+        }
     }
 
-    std::printf("\nbest DRAM read: %.1f GB/s = %.0f%% of %.0f GB/s (%.0f MB, %uK threads)\n", best,
-                100.0 * best / kSpecGBs, kSpecGBs,
-                static_cast<double>(best_pass.bytes) / static_cast<double>(kMB),
-                best_pass.threads >> 10U);
-    std::printf("decode ceiling at 3.27 GB per token: %.0f tok/s\n", best * 1e9 / kBytesPerToken);
+    std::printf("\nbest read: %.1f GB/s = %.0f%% of %.0f GB/s (%s, %.0f MB, %uK threads)\n",
+                best.gbs, 100.0 * best.gbs / kSpecGBs, kSpecGBs, best.kernel,
+                static_cast<double>(best.pass.bytes) / static_cast<double>(kMB),
+                best.pass.threads >> 10U);
+    std::printf("decode ceiling at 3.27 GB per token: %.0f tok/s\n",
+                best.gbs * 1e9 / kBytesPerToken);
 
     out->release();
     src->release();
     queue->release();
-    pso->release();
+    for (const Kernel &k : kernels) {
+        k.pso->release();
+    }
     device->release();
     pool->release();
     return 0;
