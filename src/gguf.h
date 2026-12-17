@@ -78,6 +78,8 @@ using Value = std::variant<std::uint64_t, std::int64_t, double, bool, std::strin
 std::string to_string(const Value &v);
 
 // A read-only mmap of a whole file. Move-only, unmaps on destruction.
+// The mapping is rounded up to whole pages, so it can back a no-copy Metal buffer. Bytes past
+// size() up to mapped_size() read as zero.
 class Mapping {
   public:
     Mapping() = default;
@@ -89,11 +91,13 @@ class Mapping {
     Mapping &operator=(const Mapping &) = delete;
 
     [[nodiscard]] const std::uint8_t *data() const noexcept { return data_; }
-    [[nodiscard]] std::uint64_t size() const noexcept { return size_; }
+    [[nodiscard]] std::uint64_t size() const noexcept { return size_; } // file size
+    [[nodiscard]] std::uint64_t mapped_size() const noexcept { return mapped_; }
 
   private:
     const std::uint8_t *data_ = nullptr;
     std::uint64_t size_ = 0;
+    std::uint64_t mapped_ = 0; // size_ rounded up to the page size
 };
 
 struct File {

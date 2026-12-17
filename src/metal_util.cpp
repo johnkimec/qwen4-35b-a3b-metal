@@ -68,6 +68,13 @@ MTL::ComputePipelineState *make_pipeline(MTL::Device *device, const std::string 
     return pso;
 }
 
+MTL::Buffer *new_no_copy_buffer(MTL::Device *device, const void *ptr, std::uint64_t bytes) {
+    // note(johnkimec): the 4-argument newBuffer is newBufferWithBytesNoCopy. the 3-argument one
+    // (pointer, length, options) is newBufferWithBytes, which copies. no deallocator, since
+    // the mapping's owner unmaps it.
+    return device->newBuffer(ptr, bytes, MTL::ResourceStorageModeShared, nullptr);
+}
+
 double run(MTL::CommandQueue *queue, const Encode &encode) {
     // note(johnkimec): commandBuffer() and computeCommandEncoder() are autoreleased, so each
     // run gets its own pool. without it they pile up across runs.

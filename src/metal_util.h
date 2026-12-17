@@ -5,6 +5,7 @@
 #include <Foundation/Foundation.hpp>
 #include <Metal/Metal.hpp>
 
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -22,6 +23,12 @@ NS::String *ns(const char *s);
 // Returns nullptr after printing why. The caller owns the pipeline: release() it.
 MTL::ComputePipelineState *make_pipeline(MTL::Device *device, const std::string &file,
                                          const std::string &kernel);
+
+// Wraps memory the caller owns (an mmap) in a shared Metal buffer, without copying it.
+// `ptr` must be page-aligned and `bytes` whole pages. The memory must outlive the buffer.
+// nullptr if Metal refuses (for example when `bytes` is over maxBufferLength). The caller owns
+// the buffer and must release() it before unmapping.
+MTL::Buffer *new_no_copy_buffer(MTL::Device *device, const void *ptr, std::uint64_t bytes);
 
 // Fills one compute pass: set the pipeline, buffers and bytes, and dispatch.
 using Encode = std::function<void(MTL::ComputeCommandEncoder *)>;

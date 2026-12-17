@@ -96,33 +96,42 @@ Mapping::Mapping(const std::string &path) {
         throw std::runtime_error("cannot stat " + path);
     }
     const auto size = static_cast<std::uint64_t>(st.st_size);
+    // note(johnkimec): newBufferWithBytesNoCopy wants a length in whole pages (16 KB on Apple
+    // silicon), and shard sizes are not. mapping past the end of the file is fine as long as it
+    // stays inside the last page. the OS zero-fills the rest of that page. a whole page past
+    // the end would fault (SIGBUS) on access.
+    const auto page = static_cast<std::uint64_t>(sysconf(_SC_PAGESIZE));
+    const std::uint64_t mapped = (size + page - 1) / page * page;
     // note(johnkimec): MAP_SHARED + PROT_READ. pages come straight from the page cache, nothing
     // is copied, and the GPU can later read the same pages through a no-copy Metal buffer.
-    void *p = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+    void *p = mmap(nullptr, mapped, PROT_READ, MAP_SHARED, fd, 0);
     ::close(fd);
     if (p == MAP_FAILED) {
         throw std::runtime_error("mmap failed for " + path);
     }
     data_ = static_cast<const std::uint8_t *>(p);
     size_ = size;
+    mapped_ = mapped;
 }
 
 Mapping::~Mapping() {
     if (data_ != nullptr) {
-        munmap(const_cast<std::uint8_t *>(data_), size_);
+        munmap(const_cast<std::uint8_t *>(data_), mapped_);
     }
 }
 
 Mapping::Mapping(Mapping &&other) noexcept
-    : data_(std::exchange(other.data_, nullptr)), size_(std::exchange(other.size_, 0)) {}
+    : data_(std::exchange(other.data_, nullptr)), size_(std::exchange(other.size_, 0)),
+      mapped_(std::exchange(other.mapped_, 0)) {}
 
 Mapping &Mapping::operator=(Mapping &&other) noexcept {
     if (this != &other) {
         if (data_ != nullptr) {
-            munmap(const_cast<std::uint8_t *>(data_), size_);
+            munmap(const_cast<std::uint8_t *>(data_), mapped_);
         }
         data_ = std::exchange(other.data_, nullptr);
         size_ = std::exchange(other.size_, 0);
+        mapped_ = std::exchange(other.mapped_, 0);
     }
     return *this;
 }
