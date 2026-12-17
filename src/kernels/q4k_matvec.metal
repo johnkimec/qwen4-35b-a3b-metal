@@ -1,0 +1,132 @@
+// Q4_K matrix x vector, y = W x, with W in GGUF Q4_K blocks, x as T (float or half) and y as
+// float. CAR-8.
+#include <metal_stdlib>
+using namespace metal;
+
+// Same layout as ggml's block_q4_K, 256 weights in 144 bytes.
+struct block_q4_K {
+    half d;           // multiplies the 8 sub-block scales
+    half dmin;        // multiplies the 8 sub-block mins
+    uchar scales[12]; // 8 x (6-bit scale, 6-bit min), packed
+    uchar qs[128];    // 256 x 4-bit values
+};
+
+// Same layout as MatvecArgs in tools/q4k_matvec.cpp.
+struct MatvecArgs {
+    uint n_in;   // weights per row, a multiple of 256
+    uint n_rows; // rows of W, the length of y
+};
+
+// Sub-block j's 6-bit scale (x) and min (y).
+// note(johnkimec): ggml's get_scale_min_k4. sub-blocks 0-3 keep theirs in the low 6 bits of bytes
+// 0-3 and 4-7. sub-blocks 4-7 take the low 4 bits from bytes 8-11 and the top 2 bits from the
+// spare high bits of bytes 0-7.
+static inline uint2 scale_min(device const uchar* s, uint j) {
+    if (j < 4) {
+        return uint2(s[j] & 63u, s[j + 4] & 63u);
+    }
+    return uint2((s[j + 4] & 0xFu) | ((s[j - 4] >> 6) << 4), (s[j + 4] >> 4) | ((s[j] >> 6) << 4));
+}
+
+// One SIMD group per R consecutive rows. A row of n_in weights is n_in / 256 blocks, each read as
+// 4 parts of 64 weights (32 bytes of qs), and the 32 lanes take the parts in turn.
+// note(johnkimec): a lane loads its part of x once and uses it for all R rows, so x is fetched
+// once per R rows instead of once per row. with R = 1 the kernel is bound by fetching x (8 KB per
+// row in fp32 against 1.15 KB of weights), measured Dec 17.
+// note(johnkimec): for a 2048-wide row the 8 blocks are 32 parts, one per lane, so a SIMD group
+// reads each row's 1152 bytes as one contiguous stretch.
+// note(johnkimec): x is a char pointer cast to T inside, so every instantiation has the same
+// signature and they can share one typedef below.
+template <typename T, uint R>
+kernel void q4k_matvec(device const block_q4_K* w [[buffer(0)]],
+                       device const char* x_bytes  [[buffer(1)]],
+                       device float* y             [[buffer(2)]],
+                       constant MatvecArgs& a      [[buffer(3)]],
+                       uint group [[threadgroup_position_in_grid]],
+                       uint sg    [[simdgroup_index_in_threadgroup]],
+                       uint n_sg  [[simdgroups_per_threadgroup]],
+                       uint lane  [[thread_index_in_simdgroup]]) {
+    const uint row0 = (group * n_sg + sg) * R;
+    if (row0 >= a.n_rows) {
+        return;
+    }
+    device const vec<T, 4>* x4 = (device const vec<T, 4>*)x_bytes;
+    const uint nb = a.n_in / 256;
+
+    float acc[R];
+    for (uint r = 0; r < R; ++r) {
+        acc[r] = 0.0f;
+    }
+    for (uint p = lane; p < nb * 4; p += 32) {
+        const uint part = p % 4;
+
+        // This part's 64 values of x, loaded once. Weights 0-31 pair with lo, 32-63 with hi.
+        float4 lo[8];
+        float4 hi[8];
+        float x_lo = 0.0f;
+        float x_hi = 0.0f;
+        device const vec<T, 4>* xs = x4 + ((p / 4) * 256 + part * 64) / 4;
+        for (uint k = 0; k < 8; ++k) {
+            lo[k] = float4(xs[k]);
+            hi[k] = float4(xs[k + 8]);
+            x_lo += lo[k].x + lo[k].y + lo[k].z + lo[k].w;
+            x_hi += hi[k].x + hi[k].y + hi[k].z + hi[k].w;
+        }
+
+        for (uint r = 0; r < R; ++r) {
+            const uint row = row0 + r;
+            if (row >= a.n_rows) {
+                break;
+            }
+            device const block_q4_K& b = w[ulong(row) * nb + p / 4];
+            const uint2 sm_lo = scale_min(b.scales, 2 * part);     // weights 0-31 of the part
+            const uint2 sm_hi = scale_min(b.scales, 2 * part + 1); // weights 32-63
+            device const uint4* q = (device const uint4*)(b.qs + 32 * part);
+
+            // note(johnkimec): byte l holds weight l in its low nibble and weight l + 32 in its
+            // high nibble. word k of the 8 covers bytes 4k to 4k + 3, so its low nibbles pair
+            // with lo[k] and its high nibbles with hi[k]. sum q * x and x separately, so each
+            // sub-block's scale and min apply once, since
+            // sum((d sc q - dmin m) x) = d sc sum(q x) - dmin m sum(x).
+            float qx_lo = 0.0f;
+            float qx_hi = 0.0f;
+            for (uint k = 0; k < 2; ++k) {
+                const uint4 v = q[k];
+                for (uint u = 0; u < 4; ++u) {
+                    const uint word = v[u];
+                    const float4 q_lo = float4(uint4(word & 0xFu, (word >> 8) & 0xFu,
+                                                     (word >> 16) & 0xFu, (word >> 24) & 0xFu));
+                    const float4 q_hi = float4(uint4((word >> 4) & 0xFu, (word >> 12) & 0xFu,
+                                                     (word >> 20) & 0xFu, word >> 28));
+                    qx_lo += dot(q_lo, lo[k * 4 + u]);
+                    qx_hi += dot(q_hi, hi[k * 4 + u]);
+                }
+            }
+            const float d = float(b.d);
+            const float dmin = float(b.dmin);
+            acc[r] += d * (float(sm_lo.x) * qx_lo + float(sm_hi.x) * qx_hi) -
+                      dmin * (float(sm_lo.y) * x_lo + float(sm_hi.y) * x_hi);
+        }
+    }
+    for (uint r = 0; r < R; ++r) {
+        const float total = simd_sum(acc[r]);
+        if (lane == 0 && row0 + r < a.n_rows) {
+            y[row0 + r] = total;
+        }
+    }
+}
+
+typedef decltype(q4k_matvec<float, 1>) q4k_matvec_t;
+template [[host_name("q4k_matvec_r1_f32")]] kernel q4k_matvec_t q4k_matvec<float, 1>;
+template [[host_name("q4k_matvec_r1_f16")]] kernel q4k_matvec_t q4k_matvec<half, 1>;
+template [[host_name("q4k_matvec_r4_f32")]] kernel q4k_matvec_t q4k_matvec<float, 4>;
+template [[host_name("q4k_matvec_r4_f16")]] kernel q4k_matvec_t q4k_matvec<half, 4>;
+template [[host_name("q4k_matvec_r8_f32")]] kernel q4k_matvec_t q4k_matvec<float, 8>;
+template [[host_name("q4k_matvec_r8_f16")]] kernel q4k_matvec_t q4k_matvec<half, 8>;
+
+// dst[i] = src[i] rounded to half (round to nearest even).
+kernel void f32_to_f16(device const float* src [[buffer(0)]],
+                       device half* dst        [[buffer(1)]],
+                       uint i [[thread_position_in_grid]]) {
+    dst[i] = half(src[i]);
+}
