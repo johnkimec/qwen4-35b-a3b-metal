@@ -8,7 +8,7 @@ struct block_q8_0 {
     char qs[32]; // weight = d x qs[i]
 };
 
-// Same layout as MatvecArgs in tools/q8_0_matvec.cpp.
+// Same layout as MatvecArgs in tools/q8_0_matvec.cpp and tools/bringup.cpp.
 struct MatvecArgs {
     uint n_in;   // weights per row, a multiple of 32
     uint n_rows; // rows of W, the length of y

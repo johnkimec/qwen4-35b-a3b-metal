@@ -396,4 +396,15 @@ std::optional<std::uint64_t> File::get_uint(const std::string &key) const {
     return std::nullopt;
 }
 
+std::optional<double> File::get_float(const std::string &key) const {
+    const auto it = kv.find(key);
+    if (it == kv.end()) {
+        return std::nullopt;
+    }
+    if (const auto *d = std::get_if<double>(&it->second)) {
+        return *d;
+    }
+    return std::nullopt;
+}
+
 } // namespace qwen4::gguf

@@ -116,6 +116,7 @@ struct File {
     [[nodiscard]] const Tensor *find(std::string_view name) const;
     [[nodiscard]] std::optional<std::string> get_string(const std::string &key) const;
     [[nodiscard]] std::optional<std::uint64_t> get_uint(const std::string &key) const;
+    [[nodiscard]] std::optional<double> get_float(const std::string &key) const;
 };
 
 } // namespace qwen4::gguf
