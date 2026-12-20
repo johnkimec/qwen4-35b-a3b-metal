@@ -1,5 +1,5 @@
 // Run a GGUF through llama.cpp one token at a time and save every named
-// intermediate tensor + the logits as .npy. Reference for engine bring-up. CAR-6.
+// intermediate tensor + the logits as .npy. Reference for engine bring-up.
 //
 //   dump_llama -m models/tiny/tiny-Q4_K_M.gguf -o refs/tiny -p "The capital of France is" -n 16
 //   dump_llama -m models/tiny/tiny-bf16.gguf   -o refs/tiny-bf16 --tokens refs/tiny/tokens.txt -n 0

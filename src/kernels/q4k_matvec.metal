@@ -1,5 +1,5 @@
 // Q4_K matrix x vector, y = W x, with W in GGUF Q4_K blocks, x as T (float or half) and y as
-// float. CAR-8.
+// float.
 #include <metal_stdlib>
 using namespace metal;
 

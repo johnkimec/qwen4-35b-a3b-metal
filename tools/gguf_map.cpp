@@ -1,5 +1,5 @@
 // gguf_map: wrap each mmap'd GGUF shard in one no-copy Metal buffer, and check that the GPU reads
-// the same bytes as the CPU. CAR-7.
+// the same bytes as the CPU.
 //
 //   build/release/bin/gguf_map models/Qwen4-35B-A3B-Q4_K_M-0000?-of-00003.gguf
 //

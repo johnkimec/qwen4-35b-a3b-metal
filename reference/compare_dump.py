@@ -1,4 +1,4 @@
-"""Compare an engine dump with a llama.cpp reference dump, tensor by tensor. CAR-9.
+"""Compare an engine dump with a llama.cpp reference dump, tensor by tensor.
 
 Both dirs hold stepNNN/<name>.npy in dump_llama's layout (src/dump.h writes the engine side).
 Only tensors the engine wrote are compared, in the order llama.cpp computed them, so the first

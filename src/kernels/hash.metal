@@ -1,5 +1,5 @@
 // Position-dependent hash of a byte range, to check that the GPU reads the bytes the CPU sees.
-// CAR-7. tools/gguf_map.cpp computes the same hash on the CPU.
+// tools/gguf_map.cpp computes the same hash on the CPU.
 #include <metal_stdlib>
 using namespace metal;
 

@@ -1,4 +1,4 @@
-// GGUF reader: mmap the file, parse the header, metadata and tensor table. CAR-7.
+// GGUF reader: mmap the file, parse the header, metadata and tensor table.
 // No copies: tensor data stays in the mapping, and a tensor is an offset into it.
 //
 // Layout (v3, little endian):

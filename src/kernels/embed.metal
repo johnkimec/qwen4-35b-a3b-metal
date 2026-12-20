@@ -1,5 +1,5 @@
 // Token embedding, one row of a Q8_0 table unpacked to fp32. Writes the row once (model.input_embed)
-// and once per residual stream (hc_init). CAR-9.
+// and once per residual stream (hc_init).
 #include <metal_stdlib>
 using namespace metal;
 

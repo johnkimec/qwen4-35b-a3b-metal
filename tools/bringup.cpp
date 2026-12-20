@@ -1,5 +1,5 @@
 // bringup: the engine as it is being built, run on the tiny model one token at a time, with every
-// tensor it computes dumped for reference/compare_dump.py. CAR-9.
+// tensor it computes dumped for reference/compare_dump.py.
 //
 //   build/release/bin/bringup models/tiny/tiny-Q4_K_M.gguf refs/tiny out/tiny
 //   uv run python reference/compare_dump.py out/tiny refs/tiny
@@ -33,7 +33,7 @@ using qwen4::gguf::File;
 using qwen4::gguf::Tensor;
 
 // note(johnkimec): widths are the same in the tiny and the real model (CONVENTIONS.md). they move
-// to a shared config with the startup check later in CAR-9.
+// to a shared config with the startup check later.
 constexpr std::uint32_t kEmbd = 2048;           // hidden size, qwen4exp.embedding_length
 constexpr std::uint32_t kStreams = 4;           // residual streams, qwen4exp.hyper_connection.count
 constexpr std::uint32_t kLowRank = 256;         // qwen4exp.hyper_connection.low_rank

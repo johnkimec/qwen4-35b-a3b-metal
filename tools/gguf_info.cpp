@@ -1,4 +1,4 @@
-// gguf_info: print a GGUF file's header, metadata and tensor table. CAR-7.
+// gguf_info: print a GGUF file's header, metadata and tensor table.
 //
 //   build/release/bin/gguf_info models/tiny/tiny-Q4_K_M.gguf
 //   build/release/bin/gguf_info --tensors <file.gguf>

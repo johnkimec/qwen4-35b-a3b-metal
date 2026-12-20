@@ -1,5 +1,5 @@
 // Engine tensor dumps in dump_llama's layout, so reference/compare_dump.py can line them up with
-// refs/tiny by file name. CAR-9.
+// refs/tiny by file name.
 //
 //   <dir>/step000/<name>.npy   one fp32 file per tensor, numpy shape (slowest dim first)
 //

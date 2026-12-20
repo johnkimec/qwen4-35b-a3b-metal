@@ -1,6 +1,6 @@
 // q4k_matvec: run the Q4_K matvec kernel (src/kernels/q4k_matvec.metal) on a real expert tensor,
 // check it against a CPU reference and time it, for 1, 4 and 8 rows per SIMD group, each with an
-// fp32 and an fp16 input vector. CAR-8.
+// fp32 and an fp16 input vector.
 //
 //   build/release/bin/q4k_matvec models/Qwen4-35B-A3B-Q4_K_M-0000?-of-00003.gguf
 //   build/release/bin/q4k_matvec --tensor blk.0.ffn_down_exps.weight models/...gguf

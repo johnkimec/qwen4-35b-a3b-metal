@@ -1,4 +1,4 @@
-// Q8_0 matrix x vector, y = W x, with W in GGUF Q8_0 blocks and x and y as float. CAR-9.
+// Q8_0 matrix x vector, y = W x, with W in GGUF Q8_0 blocks and x and y as float.
 #include <metal_stdlib>
 using namespace metal;
 

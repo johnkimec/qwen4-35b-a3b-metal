@@ -1,4 +1,4 @@
-// Read bandwidth: how many GB/s a plain streaming read reaches on this GPU. CAR-7.
+// Read bandwidth: how many GB/s a plain streaming read reaches on this GPU.
 // Two read patterns x buffer size x thread count. Checks that the GPU read every byte, and prints
 // the best result as a % of the 400 GB/s spec.
 

@@ -1,4 +1,4 @@
-// Streaming reads for the bandwidth test. CAR-7.
+// Streaming reads for the bandwidth test.
 #include <metal_stdlib>
 using namespace metal;
 

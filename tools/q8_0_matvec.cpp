@@ -1,5 +1,5 @@
 // q8_0_matvec: run the Q8_0 matvec kernel (src/kernels/q8_0_matvec.metal) on a real tensor, check
-// every row against a CPU reference and time it, for 1, 4 and 8 rows per SIMD group. CAR-9.
+// every row against a CPU reference and time it, for 1, 4 and 8 rows per SIMD group.
 //
 //   build/release/bin/q8_0_matvec models/Qwen4-35B-A3B-Q4_K_M-0000?-of-00003.gguf
 //   build/release/bin/q8_0_matvec --tensor blk.0.hc_attn_up.weight models/...gguf
