@@ -5,8 +5,9 @@
 //   uv run python reference/compare_dump.py out/tiny refs/tiny
 //
 // Feeds the same input tokens as the reference (the prompt, then the generated tokens from
-// refs/tiny/manifest.json), one per step. Today it runs the embedding and layer 0's mixer blend
-// (build_hc_mix in llama.cpp's src/models/qwen4exp.cpp), all in one command buffer per step.
+// refs/tiny/manifest.json), one per step. Today it runs the embedding, layer 0's mixer blend
+// (build_hc_mix in llama.cpp's src/models/qwen4exp.cpp) and the start of layer 0's DeltaNet
+// (build_layer_attn_linear, up to the gates), all in one command buffer per step.
 // Each new kernel adds its stage here, with its output dumped under llama.cpp's name.
 
 #include "dump.h"
@@ -39,6 +40,14 @@ constexpr std::uint32_t kStreams = 4;           // residual streams, qwen4exp.hy
 constexpr std::uint32_t kLowRank = 256;         // qwen4exp.hyper_connection.low_rank
 constexpr std::uint32_t kHc = kStreams * kEmbd; // all streams as one vector, 8192 floats
 
+constexpr std::uint32_t kHeadDim = 128; // qwen4exp.ssm.state_size, q, k and v heads alike
+constexpr std::uint32_t kKHeads = 16;   // qwen4exp.ssm.group_count, q and k heads
+constexpr std::uint32_t kVHeads = 32;   // qwen4exp.ssm.time_step_rank, v heads
+constexpr std::uint32_t kInner = kVHeads * kHeadDim; // qwen4exp.ssm.inner_size, 4096 floats
+constexpr std::uint32_t kQkv = (2 * kKHeads * kHeadDim) + kInner; // q, k and v, 8192 floats
+constexpr std::uint32_t kQkvz = kQkv + kInner;                    // then z, 12288 floats
+constexpr std::uint32_t kBetaAlpha = 2 * kVHeads;                 // beta, then alpha, 64 floats
+
 constexpr std::uint32_t kNormThreads = 256; // per stream, 8 numbers each
 constexpr std::uint32_t kEltThreads = 256;
 constexpr std::uint32_t kSimdGroups = 4; // per matvec threadgroup
@@ -62,7 +71,7 @@ struct EltArgs {
     float s;
 };
 
-// Same layout as MatvecArgs in q8_0_matvec.metal.
+// Same layout as MatvecArgs in q8_0_matvec.metal and bf16_matvec.metal.
 struct MatvecArgs {
     std::uint32_t n_in;
     std::uint32_t n_rows;
@@ -72,6 +81,11 @@ struct MatvecArgs {
 struct HcArgs {
     std::uint32_t n_embd;
     std::uint32_t n_streams;
+};
+
+// Same layout as GateArgs in deltanet.metal.
+struct GateArgs {
+    std::uint32_t n_heads;
 };
 
 // The tensor called name, checked to be type with ne[0] = in and ne[1] = out. Throws if not.
@@ -90,7 +104,8 @@ void dispatch_elementwise(MTL::ComputeCommandEncoder *enc, std::uint32_t n) {
     enc->dispatchThreads(MTL::Size(n, 1, 1), MTL::Size(std::min(n, kEltThreads), 1, 1));
 }
 
-// y = W x with q8_0_matvec_r1, W at offset bytes into weights (n_in in, n_rows out).
+// y = W x with an R = 1 matvec kernel (q8_0_matvec_r1 or bf16_matvec_r1), W at offset bytes into
+// weights (n_in in, n_rows out).
 // note(johnkimec): R = 1, since these matrices are small (2 MB) and need every SIMD group they can
 // get (CONVENTIONS.md, matvec shape).
 void encode_matvec(MTL::ComputeCommandEncoder *enc, MTL::ComputePipelineState *pso,
@@ -162,7 +177,11 @@ int run_bringup(int argc, char **argv) {
     if (f.get_string("general.architecture") != "qwen4exp" ||
         f.get_uint("qwen4exp.embedding_length") != kEmbd ||
         f.get_uint("qwen4exp.hyper_connection.count") != kStreams ||
-        f.get_uint("qwen4exp.hyper_connection.low_rank") != kLowRank) {
+        f.get_uint("qwen4exp.hyper_connection.low_rank") != kLowRank ||
+        f.get_uint("qwen4exp.ssm.state_size") != kHeadDim ||
+        f.get_uint("qwen4exp.ssm.group_count") != kKHeads ||
+        f.get_uint("qwen4exp.ssm.time_step_rank") != kVHeads ||
+        f.get_uint("qwen4exp.ssm.inner_size") != kInner) {
         return qwen4::die("not a qwen4exp model with the expected widths");
     }
     const std::optional<double> eps = f.get_float("qwen4exp.attention.layer_norm_rms_epsilon");
@@ -187,6 +206,13 @@ int run_bringup(int argc, char **argv) {
     const Tensor &down_inject =
         need(f, "blk.0.hc_attn_down_inject.weight", Type::Q8_0, kHc, kLowRank + kStreams);
     const Tensor &up = need(f, "blk.0.hc_attn_up.weight", Type::Q8_0, kLowRank, kHc);
+
+    // Layer 0's DeltaNet. attn_qkv_gate holds the q, k and v rows, then the z rows. ssm_beta_alpha
+    // holds one beta row per v head, then one alpha row per v head.
+    const Tensor &qkvz_w = need(f, "blk.0.attn_qkv_gate.weight", Type::Q8_0, kEmbd, kQkvz);
+    const Tensor &ba_w = need(f, "blk.0.ssm_beta_alpha.weight", Type::BF16, kEmbd, kBetaAlpha);
+    const Tensor &dt_w = need(f, "blk.0.ssm_dt.bias", Type::F32, kVHeads, 1);
+    const Tensor &a_w = need(f, "blk.0.ssm_a", Type::F32, kVHeads, 1);
     std::printf("%s: %llu-token vocab, %zu steps\n", f.path.c_str(),
                 static_cast<unsigned long long>(vocab), tokens.size());
 
@@ -205,8 +231,12 @@ int run_bringup(int argc, char **argv) {
     MTL::ComputePipelineState *matvec =
         qwen4::make_pipeline(device, "q8_0_matvec.metal", "q8_0_matvec_r1");
     MTL::ComputePipelineState *hc_pre = qwen4::make_pipeline(device, "hc.metal", "hc_pre_gated");
-    const std::vector<MTL::ComputePipelineState *> pipelines{embed, rms_norm, mul,   scale,
-                                                             silu,  matvec,   hc_pre};
+    MTL::ComputePipelineState *bf16_matvec =
+        qwen4::make_pipeline(device, "bf16_matvec.metal", "bf16_matvec_r1");
+    MTL::ComputePipelineState *gdn_gates =
+        qwen4::make_pipeline(device, "deltanet.metal", "gdn_gates");
+    const std::vector<MTL::ComputePipelineState *> pipelines{
+        embed, rms_norm, mul, scale, silu, matvec, hc_pre, bf16_matvec, gdn_gates};
     if (std::ranges::find(pipelines, nullptr) != pipelines.end()) {
         return 1;
     }
@@ -224,8 +254,14 @@ int run_bringup(int argc, char **argv) {
     MTL::Buffer *lo = floats(kLowRank);
     MTL::Buffer *gate = floats(kHc);
     MTL::Buffer *mixed = floats(kEmbd);
-    const std::vector<MTL::Buffer *> buffers{weights, token,     x,  streams, norm,
-                                             hc_norm, lo_inject, lo, gate,    mixed};
+    MTL::Buffer *qkvz = floats(kQkvz);
+    MTL::Buffer *ba = floats(kBetaAlpha);
+    MTL::Buffer *beta = floats(kVHeads);
+    MTL::Buffer *a_softplus = floats(kVHeads);
+    MTL::Buffer *gdn_gate = floats(kVHeads);
+    const std::vector<MTL::Buffer *> buffers{weights, token,     x,    streams,    norm,
+                                             hc_norm, lo_inject, lo,   gate,       mixed,
+                                             qkvz,    ba,        beta, a_softplus, gdn_gate};
     if (std::ranges::find(buffers, nullptr) != buffers.end()) {
         return qwen4::die("buffer allocation failed");
     }
@@ -236,6 +272,7 @@ int run_bringup(int argc, char **argv) {
     const EltArgs scale_args{kLowRank + kStreams, 1.0F / kStreams};
     const EltArgs silu_args{kLowRank, 0.0F};
     const HcArgs hc_args{kEmbd, kStreams};
+    const GateArgs gate_args{kVHeads};
     const qwen4::Encode encode = [&](MTL::ComputeCommandEncoder *enc) {
         // Embedding: x, and the streams as 4 copies of it (hc_init).
         enc->setComputePipelineState(embed);
@@ -285,6 +322,22 @@ int run_bringup(int argc, char **argv) {
         enc->setBuffer(mixed, 0, 2);
         enc->setBytes(&hc_args, sizeof(hc_args), 3);
         dispatch_elementwise(enc, kEmbd);
+
+        // DeltaNet projections. q, k, v and z from one Q8_0 matvec, beta and alpha from one BF16
+        // matvec, both reading hc_mixed-0.
+        encode_matvec(enc, matvec, weights, qkvz_w.offset, mixed, qkvz, kEmbd, kQkvz);
+        encode_matvec(enc, bf16_matvec, weights, ba_w.offset, mixed, ba, kEmbd, kBetaAlpha);
+
+        // beta_sigmoid-0, a_softplus-0 and gate-0, one thread per v head.
+        enc->setComputePipelineState(gdn_gates);
+        enc->setBuffer(ba, 0, 0);
+        enc->setBuffer(weights, dt_w.offset, 1);
+        enc->setBuffer(weights, a_w.offset, 2);
+        enc->setBuffer(beta, 0, 3);
+        enc->setBuffer(a_softplus, 0, 4);
+        enc->setBuffer(gdn_gate, 0, 5);
+        enc->setBytes(&gate_args, sizeof(gate_args), 6);
+        dispatch_elementwise(enc, kVHeads);
     };
 
     const auto data = [](MTL::Buffer *b) { return static_cast<const float *>(b->contents()); };
@@ -302,8 +355,17 @@ int run_bringup(int argc, char **argv) {
         dump.write(qwen4::layer_name("hc_inject", 0), data(lo_inject) + kLowRank, {kStreams});
         dump.write(qwen4::layer_name("hc_gate", 0), data(gate), {kHc});
         dump.write(qwen4::layer_name("hc_mixed", 0), data(mixed), {kEmbd});
+        dump.write(qwen4::layer_name("linear_attn_qkvz", 0), data(qkvz), {kQkvz});
+        dump.write(qwen4::layer_name("linear_attn_qkv_mixed", 0), data(qkvz), {kQkv});
+        dump.write(qwen4::layer_name("z", 0), data(qkvz) + kQkv, {kInner});
+        dump.write(qwen4::layer_name("beta_alpha", 0), data(ba), {kBetaAlpha});
+        dump.write(qwen4::layer_name("beta", 0), data(ba), {kVHeads, 1});
+        dump.write(qwen4::layer_name("alpha", 0), data(ba) + kVHeads, {kVHeads});
+        dump.write(qwen4::layer_name("beta_sigmoid", 0), data(beta), {kVHeads, 1});
+        dump.write(qwen4::layer_name("a_softplus", 0), data(a_softplus), {kVHeads});
+        dump.write(qwen4::layer_name("gate", 0), data(gdn_gate), {kVHeads});
     }
-    std::printf("wrote 7 tensors per step for %zu steps to %s\n", tokens.size(), argv[3]);
+    std::printf("wrote %zu steps to %s\n", tokens.size(), argv[3]);
 
     for (MTL::Buffer *b : buffers) {
         b->release();
