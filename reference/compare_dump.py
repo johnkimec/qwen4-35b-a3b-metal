@@ -45,7 +45,7 @@ def top_k_gap(logits: np.ndarray, k: int) -> float:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("a", type=Path, help="engine dump dir")
-    ap.add_argument("b", type=Path, help="reference dump dir (refs/tiny)")
+    ap.add_argument("b", type=Path, help="reference dump dir (refs/tiny-metal)")
     ap.add_argument("--step", type=int, help="compare one step only")
     ap.add_argument("--only", help="regex on tensor names")
     # note(johnkimec): 1e-4 since Dec 20. the engine matches refs/tiny-metal to 4.9e-7 on layer 0,

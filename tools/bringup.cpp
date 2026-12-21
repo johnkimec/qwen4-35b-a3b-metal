@@ -1,14 +1,14 @@
 // bringup: the engine as it is being built, run on the tiny model one token at a time, with every
 // tensor it computes dumped for reference/compare_dump.py.
 //
-//   build/release/bin/bringup models/tiny/tiny-Q4_K_M.gguf refs/tiny out/tiny
-//   uv run python reference/compare_dump.py out/tiny refs/tiny
+//   build/release/bin/bringup models/tiny/tiny-Q4_K_M.gguf refs/tiny-metal out/tiny
+//   uv run python reference/compare_dump.py out/tiny refs/tiny-metal
 //
-// Feeds the same input tokens as the reference (the prompt, then the generated tokens from
-// refs/tiny/manifest.json), one per step. Today it runs the embedding, layer 0's mixer blend
-// (build_hc_mix in llama.cpp's src/models/qwen4exp.cpp) and the start of layer 0's DeltaNet
-// (build_layer_attn_linear) and its hc_combine back into the streams, all in one command buffer
-// per step.
+// Feeds the same input tokens as the reference (the prompt, then the generated tokens, from
+// refs/tiny-metal/manifest.json), one per step. Today it runs the embedding and layer 0 up to the
+// FFN's input: the attention blend (build_hc_mix in llama.cpp's src/models/qwen4exp.cpp), the
+// whole DeltaNet block (build_layer_attn_linear), its hc_combine back into the streams, and the
+// FFN blend (build_hc_mix again). All in one command buffer per step.
 // Each new kernel adds its stage here, with its output dumped under llama.cpp's name.
 
 #include "dump.h"
@@ -147,6 +147,96 @@ void encode_matvec(MTL::ComputeCommandEncoder *enc, MTL::ComputePipelineState *p
                               MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
 }
 
+// The weights of one build_hc_mix. down_inject holds 256 low-rank down rows, then one inject row
+// per stream. Offsets are into weights. matvec is the pipeline for down_inject's and up's type.
+struct HcMixWeights {
+    MTL::Buffer *weights;
+    std::uint64_t gamma;
+    std::uint64_t down_inject;
+    std::uint64_t up;
+    MTL::ComputePipelineState *matvec;
+};
+
+// The outputs of one build_hc_mix, each dumped under llama.cpp's name. lo_inject holds lo (256),
+// then the inject weights (one per stream).
+struct HcMixBuffers {
+    MTL::Buffer *norm;      // norm, [4, 2048]
+    MTL::Buffer *hc_norm;   // hc_norm, 8192
+    MTL::Buffer *lo_inject; // 256 + 4, hc_inject is the last 4
+    MTL::Buffer *lo;        // silu(lo), 256
+    MTL::Buffer *gate;      // hc_gate, 8192
+    MTL::Buffer *mixed;     // hc_mixed, 2048, the block's input
+};
+
+struct HcMixPipelines {
+    MTL::ComputePipelineState *rms_norm;
+    MTL::ComputePipelineState *mul;
+    MTL::ComputePipelineState *scale;
+    MTL::ComputePipelineState *silu;
+    MTL::ComputePipelineState *hc_pre;
+};
+
+// build_hc_mix: the 4 residual streams in, the block's input (mixed) and the inject weights out.
+void encode_hc_mix(MTL::ComputeCommandEncoder *enc, const HcMixPipelines &p, const HcMixWeights &w,
+                   MTL::Buffer *streams, const HcMixBuffers &b, float eps) {
+    const NormArgs norm_args{kEmbd, eps};
+    const EltArgs mul_args{kHc, 0.0F};
+    const EltArgs scale_args{kLowRank + kStreams, 1.0F / kStreams};
+    const EltArgs silu_args{kLowRank, 0.0F};
+    const HcArgs hc_args{kEmbd, kStreams};
+
+    // norm: each stream normalised on its own.
+    enc->setComputePipelineState(p.rms_norm);
+    enc->setBuffer(streams, 0, 0);
+    enc->setBuffer(b.norm, 0, 1);
+    enc->setBytes(&norm_args, sizeof(norm_args), 2);
+    enc->dispatchThreadgroups(MTL::Size(kStreams, 1, 1), MTL::Size(kNormThreads, 1, 1));
+
+    // hc_norm: times each stream's gamma. One 8192-number vector from here.
+    enc->setComputePipelineState(p.mul);
+    enc->setBuffer(b.norm, 0, 0);
+    enc->setBuffer(w.weights, w.gamma, 1);
+    enc->setBuffer(b.hc_norm, 0, 2);
+    enc->setBytes(&mul_args, sizeof(mul_args), 3);
+    dispatch_elementwise(enc, kHc);
+
+    // lo (rows 0 to 255) and hc_inject (rows 256 to 259) from one matvec, all times 1/4.
+    encode_matvec(enc, w.matvec, w.weights, w.down_inject, b.hc_norm, b.lo_inject, kHc,
+                  kLowRank + kStreams);
+    enc->setComputePipelineState(p.scale);
+    enc->setBuffer(b.lo_inject, 0, 0);
+    enc->setBuffer(b.lo_inject, 0, 1);
+    enc->setBytes(&scale_args, sizeof(scale_args), 2);
+    dispatch_elementwise(enc, kLowRank + kStreams);
+
+    // hc_gate: silu(lo), then back up to 8192.
+    enc->setComputePipelineState(p.silu);
+    enc->setBuffer(b.lo_inject, 0, 0);
+    enc->setBuffer(b.lo, 0, 1);
+    enc->setBytes(&silu_args, sizeof(silu_args), 2);
+    dispatch_elementwise(enc, kLowRank);
+    encode_matvec(enc, w.matvec, w.weights, w.up, b.lo, b.gate, kLowRank, kHc);
+
+    // hc_mixed: each stream times sigmoid(its gate), then the mean of the streams.
+    enc->setComputePipelineState(p.hc_pre);
+    enc->setBuffer(b.hc_norm, 0, 0);
+    enc->setBuffer(b.gate, 0, 1);
+    enc->setBuffer(b.mixed, 0, 2);
+    enc->setBytes(&hc_args, sizeof(hc_args), 3);
+    dispatch_elementwise(enc, kEmbd);
+}
+
+// Writes the 5 tensors of one build_hc_mix of layer 0, in llama.cpp's order. A second call writes
+// them as repeats (norm-0.1 or .2, hc_norm-0.1, ...), so call it in compute order.
+void dump_hc_mix(qwen4::Dump &dump, const HcMixBuffers &b) {
+    const auto data = [](MTL::Buffer *buf) { return static_cast<const float *>(buf->contents()); };
+    dump.write(qwen4::layer_name("norm", 0), data(b.norm), {kStreams, kEmbd});
+    dump.write(qwen4::layer_name("hc_norm", 0), data(b.hc_norm), {kHc});
+    dump.write(qwen4::layer_name("hc_inject", 0), data(b.lo_inject) + kLowRank, {kStreams});
+    dump.write(qwen4::layer_name("hc_gate", 0), data(b.gate), {kHc});
+    dump.write(qwen4::layer_name("hc_mixed", 0), data(b.mixed), {kEmbd});
+}
+
 // The numbers in the JSON array under key, e.g. "prompt_tokens": [760, 6511, ...].
 // note(johnkimec): just enough JSON for dump_llama's manifest, which holds flat integer arrays.
 std::vector<std::uint32_t> int_array(const std::string &json, std::string_view key) {
@@ -225,13 +315,16 @@ int run_bringup(int argc, char **argv) {
         }
     }
 
-    // Layer 0's mixer blend. hc_attn_down_inject holds 256 low-rank down rows, then one inject row
-    // per stream.
+    // Layer 0's two blends. The attention blend's matrices are Q8_0, the FFN blend's are BF16.
     using qwen4::gguf::Type;
-    const Tensor &hc_gamma = need(f, "blk.0.hc_attn_norm.weight", Type::F32, kHc, 1);
-    const Tensor &down_inject =
+    const Tensor &attn_gamma = need(f, "blk.0.hc_attn_norm.weight", Type::F32, kHc, 1);
+    const Tensor &attn_down_inject =
         need(f, "blk.0.hc_attn_down_inject.weight", Type::Q8_0, kHc, kLowRank + kStreams);
-    const Tensor &up = need(f, "blk.0.hc_attn_up.weight", Type::Q8_0, kLowRank, kHc);
+    const Tensor &attn_up = need(f, "blk.0.hc_attn_up.weight", Type::Q8_0, kLowRank, kHc);
+    const Tensor &ffn_gamma = need(f, "blk.0.hc_ffn_norm.weight", Type::F32, kHc, 1);
+    const Tensor &ffn_down_inject =
+        need(f, "blk.0.hc_ffn_down_inject.weight", Type::BF16, kHc, kLowRank + kStreams);
+    const Tensor &ffn_up = need(f, "blk.0.hc_ffn_up.weight", Type::BF16, kLowRank, kHc);
 
     // Layer 0's DeltaNet. attn_qkv_gate holds the q, k and v rows, then the z rows. ssm_beta_alpha
     // holds one beta row per v head, then one alpha row per v head.
@@ -285,12 +378,12 @@ int run_bringup(int argc, char **argv) {
     };
     MTL::Buffer *x = floats(kEmbd);
     MTL::Buffer *streams = floats(kHc);
-    MTL::Buffer *norm = floats(kHc);
-    MTL::Buffer *hc_norm = floats(kHc);
-    MTL::Buffer *lo_inject = floats(kLowRank + kStreams);
-    MTL::Buffer *lo = floats(kLowRank);
-    MTL::Buffer *gate = floats(kHc);
-    MTL::Buffer *mixed = floats(kEmbd);
+    const auto mix_buffers = [&floats]() {
+        return HcMixBuffers{floats(kHc),      floats(kHc), floats(kLowRank + kStreams),
+                            floats(kLowRank), floats(kHc), floats(kEmbd)};
+    };
+    const HcMixBuffers attn_mix = mix_buffers();
+    const HcMixBuffers ffn_mix = mix_buffers();
     MTL::Buffer *qkvz = floats(kQkvz);
     MTL::Buffer *ba = floats(kBetaAlpha);
     MTL::Buffer *beta = floats(kVHeads);
@@ -309,24 +402,52 @@ int run_bringup(int argc, char **argv) {
     MTL::Buffer *attn_norm = floats(kInner);
     MTL::Buffer *final_out = floats(kInner);
     MTL::Buffer *block_out = floats(kEmbd);
-    // note(johnkimec): not streams in place, so hc_init still dumps the input. the layer loop
-    // will alternate two stream buffers.
+    // note(johnkimec): not streams in place, so hc_init still dumps the input. llama.cpp's stream
+    // tensors per layer are hc_combine-N after the attention block and l_last-N after the FFN (the
+    // FFN's own hc_combine is renamed l_last by build_cvec), so two buffers alternating per block
+    // fit, with hc_init dumped from x once l_last-0 overwrites streams.
     MTL::Buffer *combined = floats(kHc);
-    const std::vector<MTL::Buffer *> buffers{
-        weights,   token,      x,         streams,  norm,    hc_norm,   lo_inject,
-        lo,        gate,       mixed,     qkvz,     ba,      beta,      a_softplus,
-        gdn_gate,  conv_state, conv_raw,  conv_out, qk_norm, gdn_state, attn_out,
-        attn_norm, final_out,  block_out, combined};
+    const std::vector<MTL::Buffer *> buffers{weights,
+                                             token,
+                                             x,
+                                             streams,
+                                             attn_mix.norm,
+                                             attn_mix.hc_norm,
+                                             attn_mix.lo_inject,
+                                             attn_mix.lo,
+                                             attn_mix.gate,
+                                             attn_mix.mixed,
+                                             ffn_mix.norm,
+                                             ffn_mix.hc_norm,
+                                             ffn_mix.lo_inject,
+                                             ffn_mix.lo,
+                                             ffn_mix.gate,
+                                             ffn_mix.mixed,
+                                             qkvz,
+                                             ba,
+                                             beta,
+                                             a_softplus,
+                                             gdn_gate,
+                                             conv_state,
+                                             conv_raw,
+                                             conv_out,
+                                             qk_norm,
+                                             gdn_state,
+                                             attn_out,
+                                             attn_norm,
+                                             final_out,
+                                             block_out,
+                                             combined};
     if (std::ranges::find(buffers, nullptr) != buffers.end()) {
         return qwen4::die("buffer allocation failed");
     }
 
     const EmbedArgs embed_args{kEmbd, kStreams};
-    const NormArgs norm_args{kEmbd, static_cast<float>(*eps)};
-    const EltArgs mul_args{kHc, 0.0F};
-    const EltArgs scale_args{kLowRank + kStreams, 1.0F / kStreams};
-    const EltArgs silu_args{kLowRank, 0.0F};
-    const HcArgs hc_args{kEmbd, kStreams};
+    const HcMixPipelines mix_pipelines{rms_norm, mul, scale, silu, hc_pre};
+    const HcMixWeights attn_mix_w{weights, attn_gamma.offset, attn_down_inject.offset,
+                                  attn_up.offset, matvec};
+    const HcMixWeights ffn_mix_w{weights, ffn_gamma.offset, ffn_down_inject.offset, ffn_up.offset,
+                                 bf16_matvec};
     const GateArgs gate_args{kVHeads};
     const ConvArgs conv_args{kQkv};
     // note(johnkimec): llama.cpp's L2 norm is rms_norm with eps / 128 then times 1 / sqrt(128)
@@ -348,50 +469,14 @@ int run_bringup(int argc, char **argv) {
         enc->setBytes(&embed_args, sizeof(embed_args), 4);
         enc->dispatchThreads(MTL::Size(kEmbd, 1, 1), MTL::Size(256, 1, 1));
 
-        // norm-0: each stream normalised on its own.
-        enc->setComputePipelineState(rms_norm);
-        enc->setBuffer(streams, 0, 0);
-        enc->setBuffer(norm, 0, 1);
-        enc->setBytes(&norm_args, sizeof(norm_args), 2);
-        enc->dispatchThreadgroups(MTL::Size(kStreams, 1, 1), MTL::Size(kNormThreads, 1, 1));
-
-        // hc_norm-0: times each stream's gamma. One 8192-number vector from here.
-        enc->setComputePipelineState(mul);
-        enc->setBuffer(norm, 0, 0);
-        enc->setBuffer(weights, hc_gamma.offset, 1);
-        enc->setBuffer(hc_norm, 0, 2);
-        enc->setBytes(&mul_args, sizeof(mul_args), 3);
-        dispatch_elementwise(enc, kHc);
-
-        // lo (rows 0 to 255) and hc_inject-0 (rows 256 to 259) from one matvec, all times 1/4.
-        encode_matvec(enc, matvec, weights, down_inject.offset, hc_norm, lo_inject, kHc,
-                      kLowRank + kStreams);
-        enc->setComputePipelineState(scale);
-        enc->setBuffer(lo_inject, 0, 0);
-        enc->setBuffer(lo_inject, 0, 1);
-        enc->setBytes(&scale_args, sizeof(scale_args), 2);
-        dispatch_elementwise(enc, kLowRank + kStreams);
-
-        // hc_gate-0: silu(lo), then back up to 8192.
-        enc->setComputePipelineState(silu);
-        enc->setBuffer(lo_inject, 0, 0);
-        enc->setBuffer(lo, 0, 1);
-        enc->setBytes(&silu_args, sizeof(silu_args), 2);
-        dispatch_elementwise(enc, kLowRank);
-        encode_matvec(enc, matvec, weights, up.offset, lo, gate, kLowRank, kHc);
-
-        // hc_mixed-0: each stream times sigmoid(its gate), then the mean of the streams.
-        enc->setComputePipelineState(hc_pre);
-        enc->setBuffer(hc_norm, 0, 0);
-        enc->setBuffer(gate, 0, 1);
-        enc->setBuffer(mixed, 0, 2);
-        enc->setBytes(&hc_args, sizeof(hc_args), 3);
-        dispatch_elementwise(enc, kEmbd);
+        // The attention blend: norm-0, hc_norm-0, hc_inject-0, hc_gate-0, hc_mixed-0.
+        encode_hc_mix(enc, mix_pipelines, attn_mix_w, streams, attn_mix, static_cast<float>(*eps));
 
         // DeltaNet projections. q, k, v and z from one Q8_0 matvec, beta and alpha from one BF16
         // matvec, both reading hc_mixed-0.
-        encode_matvec(enc, matvec, weights, qkvz_w.offset, mixed, qkvz, kEmbd, kQkvz);
-        encode_matvec(enc, bf16_matvec, weights, ba_w.offset, mixed, ba, kEmbd, kBetaAlpha);
+        encode_matvec(enc, matvec, weights, qkvz_w.offset, attn_mix.mixed, qkvz, kEmbd, kQkvz);
+        encode_matvec(enc, bf16_matvec, weights, ba_w.offset, attn_mix.mixed, ba, kEmbd,
+                      kBetaAlpha);
 
         // beta_sigmoid-0, a_softplus-0 and gate-0, one thread per v head.
         enc->setComputePipelineState(gdn_gates);
@@ -464,10 +549,14 @@ int run_bringup(int argc, char **argv) {
         enc->setComputePipelineState(hc_post);
         enc->setBuffer(streams, 0, 0);
         enc->setBuffer(block_out, 0, 1);
-        enc->setBuffer(lo_inject, std::size_t{kLowRank} * sizeof(float), 2);
+        enc->setBuffer(attn_mix.lo_inject, std::size_t{kLowRank} * sizeof(float), 2);
         enc->setBuffer(combined, 0, 3);
         enc->setBytes(&post_args, sizeof(post_args), 4);
         dispatch_elementwise(enc, kHc);
+
+        // The FFN blend on hc_combine-0: norm-0.2, hc_norm-0.1, hc_inject-0.1, hc_gate-0.1,
+        // hc_mixed-0.1.
+        encode_hc_mix(enc, mix_pipelines, ffn_mix_w, combined, ffn_mix, static_cast<float>(*eps));
     };
 
     const auto data = [](MTL::Buffer *b) { return static_cast<const float *>(b->contents()); };
@@ -488,11 +577,7 @@ int run_bringup(int argc, char **argv) {
         dump.step(static_cast<int>(step));
         dump.write("model.input_embed", data(x), {kEmbd});
         dump.write("hc_init", data(streams), {kStreams, kEmbd});
-        dump.write(qwen4::layer_name("norm", 0), data(norm), {kStreams, kEmbd});
-        dump.write(qwen4::layer_name("hc_norm", 0), data(hc_norm), {kHc});
-        dump.write(qwen4::layer_name("hc_inject", 0), data(lo_inject) + kLowRank, {kStreams});
-        dump.write(qwen4::layer_name("hc_gate", 0), data(gate), {kHc});
-        dump.write(qwen4::layer_name("hc_mixed", 0), data(mixed), {kEmbd});
+        dump_hc_mix(dump, attn_mix);
         dump.write(qwen4::layer_name("linear_attn_qkvz", 0), data(qkvz), {kQkvz});
         dump.write(qwen4::layer_name("linear_attn_qkv_mixed", 0), data(qkvz), {kQkv});
         dump.write(qwen4::layer_name("z", 0), data(qkvz) + kQkv, {kInner});
@@ -519,6 +604,7 @@ int run_bringup(int argc, char **argv) {
         dump.write(qwen4::layer_name("final_output", 0), data(final_out), {kInner});
         dump.write(qwen4::layer_name("linear_attn_out", 0), data(block_out), {kEmbd});
         dump.write(qwen4::layer_name("hc_combine", 0), data(combined), {kStreams, kEmbd});
+        dump_hc_mix(dump, ffn_mix);
         dump.write(qwen4::layer_name("new_state", 0), data(gdn_state),
                    {kVHeads, kHeadDim, kHeadDim});
     }
