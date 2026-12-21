@@ -72,3 +72,58 @@ kernel void gdn_conv(device const float* x     [[buffer(0)]],
     s[1] = s2;
     s[2] = xc;
 }
+
+// Same layout as RecurrentArgs in tools/bringup.cpp.
+struct RecurrentArgs {
+    uint n_heads;   // value heads
+    uint n_k_heads; // q and k heads
+    float scale;    // 1 / sqrt(head size)
+};
+
+// The gated delta rule for one token. Each value head h keeps a 128 x 128 state M, stored as
+// M[j][i] with j over v and i over k (ggml's layout), and reads q and k head h % n_k_heads.
+//   M      = M x exp(gate[h])
+//   d[j]   = (v[j] - M[j] . k) x beta[h]
+//   M[j]  += k x d[j]
+//   out[j] = (M[j] . q) x scale
+// Each row j only needs its own d[j], so one SIMD group runs one row, 4 numbers per lane, and
+// writes the row back in place.
+// note(johnkimec): 128 numbers per head is 32 lanes x one float4, so the kernel works for head
+// size 128 only (qwen4exp.ssm.state_size).
+// note(johnkimec): q and k heads are tiled (h % 16, not h / 2), as in ggml's CPU
+// gated_delta_net, after the converter's V head reorder.
+kernel void gdn_recurrent(device const float* q     [[buffer(0)]],
+                          device const float* k     [[buffer(1)]],
+                          device const float* v     [[buffer(2)]],
+                          device const float* gate  [[buffer(3)]],
+                          device const float* beta  [[buffer(4)]],
+                          device float* state       [[buffer(5)]],
+                          device float* out         [[buffer(6)]],
+                          constant RecurrentArgs& a [[buffer(7)]],
+                          uint tg   [[threadgroup_position_in_grid]],
+                          uint sg   [[simdgroup_index_in_threadgroup]],
+                          uint n_sg [[simdgroups_per_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint kDim = 128;
+    const uint row = tg * n_sg + sg;
+    if (row >= a.n_heads * kDim) {
+        return;
+    }
+    const uint h = row / kDim;
+    const uint j = row % kDim;
+    const uint kh = h % a.n_k_heads;
+
+    device float4* m_row = reinterpret_cast<device float4*>(state + ulong(row) * kDim) + lane;
+    const float4 kv = reinterpret_cast<device const float4*>(k + kh * kDim)[lane];
+    const float4 qv = reinterpret_cast<device const float4*>(q + kh * kDim)[lane];
+
+    float4 m = *m_row * exp(gate[h]);
+    const float mk = simd_sum(dot(m, kv));
+    const float d = (v[row] - mk) * beta[h];
+    m += kv * d;
+    *m_row = m;
+    const float o = simd_sum(dot(m, qv));
+    if (lane == 0) {
+        out[row] = o * a.scale;
+    }
+}

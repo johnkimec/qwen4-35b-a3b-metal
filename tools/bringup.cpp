@@ -7,7 +7,7 @@
 // Feeds the same input tokens as the reference (the prompt, then the generated tokens from
 // refs/tiny/manifest.json), one per step. Today it runs the embedding, layer 0's mixer blend
 // (build_hc_mix in llama.cpp's src/models/qwen4exp.cpp) and the start of layer 0's DeltaNet
-// (build_layer_attn_linear, up to the L2 norm of q and k), all in one command buffer per step.
+// (build_layer_attn_linear, up to the recurrent update), all in one command buffer per step.
 // Each new kernel adds its stage here, with its output dumped under llama.cpp's name.
 
 #include "dump.h"
@@ -52,6 +52,7 @@ constexpr std::uint32_t kConvTaps = 4;                            // qwen4exp.ss
 constexpr std::uint32_t kConvState = kConvTaps - 1; // inputs kept per channel between tokens
 constexpr std::uint32_t kQ = kKHeads * kHeadDim;    // q channels, 2048 floats
 constexpr std::uint32_t kQk = 2 * kQ;               // q, then k, 4096 floats
+constexpr std::uint32_t kState = kVHeads * kHeadDim * kHeadDim; // 128 x 128 per v head, 2 MB
 
 constexpr std::uint32_t kNormThreads = 256; // per stream, 8 numbers each
 constexpr std::uint32_t kEltThreads = 256;
@@ -96,6 +97,13 @@ struct GateArgs {
 // Same layout as ConvArgs in deltanet.metal.
 struct ConvArgs {
     std::uint32_t n_channels;
+};
+
+// Same layout as RecurrentArgs in deltanet.metal.
+struct RecurrentArgs {
+    std::uint32_t n_heads;
+    std::uint32_t n_k_heads;
+    float scale;
 };
 
 // The tensor called name, checked to be type with ne[0] = in and ne[1] = out. Throws if not.
@@ -249,8 +257,11 @@ int run_bringup(int argc, char **argv) {
         qwen4::make_pipeline(device, "deltanet.metal", "gdn_gates");
     MTL::ComputePipelineState *gdn_conv =
         qwen4::make_pipeline(device, "deltanet.metal", "gdn_conv");
+    MTL::ComputePipelineState *gdn_recurrent =
+        qwen4::make_pipeline(device, "deltanet.metal", "gdn_recurrent");
     const std::vector<MTL::ComputePipelineState *> pipelines{
-        embed, rms_norm, mul, scale, silu, matvec, hc_pre, bf16_matvec, gdn_gates, gdn_conv};
+        embed,  rms_norm,    mul,       scale,    silu,         matvec,
+        hc_pre, bf16_matvec, gdn_gates, gdn_conv, gdn_recurrent};
     if (std::ranges::find(pipelines, nullptr) != pipelines.end()) {
         return 1;
     }
@@ -279,9 +290,14 @@ int run_bringup(int argc, char **argv) {
     MTL::Buffer *conv_raw = floats(kQkv);
     MTL::Buffer *conv_out = floats(kQkv);
     MTL::Buffer *qk_norm = floats(kQk);
+    // note(johnkimec): the second state kept between tokens, zero at the start like the conv
+    // window.
+    MTL::Buffer *gdn_state = floats(kState);
+    MTL::Buffer *attn_out = floats(kInner);
     const std::vector<MTL::Buffer *> buffers{
-        weights, token, x,    streams,    norm,     hc_norm,    lo_inject, lo,       gate,   mixed,
-        qkvz,    ba,    beta, a_softplus, gdn_gate, conv_state, conv_raw,  conv_out, qk_norm};
+        weights,  token,      x,        streams,  norm,    hc_norm,   lo_inject,
+        lo,       gate,       mixed,    qkvz,     ba,      beta,      a_softplus,
+        gdn_gate, conv_state, conv_raw, conv_out, qk_norm, gdn_state, attn_out};
     if (std::ranges::find(buffers, nullptr) != buffers.end()) {
         return qwen4::die("buffer allocation failed");
     }
@@ -298,6 +314,8 @@ int run_bringup(int argc, char **argv) {
     // (build_gdn_l2_norm in src/models/models.h), which is x / sqrt(sum(x^2) + eps).
     const NormArgs l2_args{kHeadDim, static_cast<float>(*eps) / static_cast<float>(kHeadDim)};
     const EltArgs l2_scale_args{kQk, 1.0F / std::sqrt(static_cast<float>(kHeadDim))};
+    const RecurrentArgs recurrent_args{kVHeads, kKHeads,
+                                       1.0F / std::sqrt(static_cast<float>(kHeadDim))};
     const qwen4::Encode encode = [&](MTL::ComputeCommandEncoder *enc) {
         // Embedding: x, and the streams as 4 copies of it (hc_init).
         enc->setComputePipelineState(embed);
@@ -386,17 +404,34 @@ int run_bringup(int argc, char **argv) {
         enc->setBuffer(qk_norm, 0, 1);
         enc->setBytes(&l2_scale_args, sizeof(l2_scale_args), 2);
         dispatch_elementwise(enc, kQk);
+
+        // attn_output-0 and the state moved on in place (new_state-0). One SIMD group per state
+        // row, 32 heads x 128 rows.
+        enc->setComputePipelineState(gdn_recurrent);
+        enc->setBuffer(qk_norm, 0, 0);
+        enc->setBuffer(qk_norm, std::size_t{kQ} * sizeof(float), 1);
+        enc->setBuffer(conv_out, std::size_t{kQk} * sizeof(float), 2);
+        enc->setBuffer(gdn_gate, 0, 3);
+        enc->setBuffer(beta, 0, 4);
+        enc->setBuffer(gdn_state, 0, 5);
+        enc->setBuffer(attn_out, 0, 6);
+        enc->setBytes(&recurrent_args, sizeof(recurrent_args), 7);
+        enc->dispatchThreadgroups(MTL::Size(kInner / kSimdGroups, 1, 1),
+                                  MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
     };
 
     const auto data = [](MTL::Buffer *b) { return static_cast<const float *>(b->contents()); };
     qwen4::Dump dump(argv[3]);
     std::vector<float> conv_state_at(std::size_t{kQkv} * kConvState);
+    std::vector<float> state_predelta(kState);
     for (std::size_t step = 0; step < tokens.size(); ++step) {
         std::memcpy(token->contents(), &tokens[step], sizeof(std::uint32_t));
         // note(johnkimec): conv_state_at-0 is the window before this token, and the conv kernel
         // moves it on in place, so the dump copy is taken before the run.
         std::memcpy(conv_state_at.data(), conv_state->contents(),
                     conv_state_at.size() * sizeof(float));
+        std::memcpy(state_predelta.data(), gdn_state->contents(),
+                    state_predelta.size() * sizeof(float));
         if (qwen4::run(queue, encode) < 0) {
             return 1;
         }
@@ -427,6 +462,11 @@ int run_bringup(int argc, char **argv) {
                    {kKHeads, kHeadDim});
         dump.write(qwen4::layer_name("v_conv_predelta", 0), data(conv_out) + kQk,
                    {kVHeads, kHeadDim});
+        dump.write(qwen4::layer_name("state_predelta", 0), state_predelta.data(),
+                   {kVHeads, kHeadDim, kHeadDim});
+        dump.write(qwen4::layer_name("attn_output", 0), data(attn_out), {kVHeads, kHeadDim});
+        dump.write(qwen4::layer_name("new_state", 0), data(gdn_state),
+                   {kVHeads, kHeadDim, kHeadDim});
     }
     std::printf("wrote %zu steps to %s\n", tokens.size(), argv[3]);
 
