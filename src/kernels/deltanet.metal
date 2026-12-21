@@ -32,3 +32,43 @@ kernel void gdn_gates(device const float* ba       [[buffer(0)]],
     a_softplus[h] = sp;
     gate[h] = sp * ssm_a[h];
 }
+
+// Same layout as ConvArgs in tools/bringup.cpp.
+struct ConvArgs {
+    uint n_channels; // q, k and v channels
+};
+
+// The short causal convolution over the last 4 inputs of each channel c, then silu.
+//   raw[c] = state[c][0] w[c][0] + state[c][1] w[c][1] + state[c][2] w[c][2] + x[c] w[c][3]
+//   out[c] = silu(raw[c])
+// state holds the 3 inputs before this token per channel, oldest first, and is moved on by one
+// in place (the oldest drops out, x[c] goes in last). w is ssm_conv1d, 4 taps per channel. One
+// thread per channel, so each thread owns its state row.
+// note(johnkimec): the taps are summed in order from the oldest, as ggml's CPU ssm_conv does.
+kernel void gdn_conv(device const float* x     [[buffer(0)]],
+                     device const float* w     [[buffer(1)]],
+                     device float* state       [[buffer(2)]],
+                     device float* raw         [[buffer(3)]],
+                     device float* out         [[buffer(4)]],
+                     constant ConvArgs& a      [[buffer(5)]],
+                     uint c [[thread_position_in_grid]]) {
+    if (c >= a.n_channels) {
+        return;
+    }
+    device float* s = state + ulong(c) * 3;
+    device const float* wc = w + ulong(c) * 4;
+    const float s0 = s[0];
+    const float s1 = s[1];
+    const float s2 = s[2];
+    const float xc = x[c];
+    float sum = 0.0f;
+    sum += s0 * wc[0];
+    sum += s1 * wc[1];
+    sum += s2 * wc[2];
+    sum += xc * wc[3];
+    raw[c] = sum;
+    out[c] = sum / (1.0f + exp(-sum));
+    s[0] = s1;
+    s[1] = s2;
+    s[2] = xc;
+}
