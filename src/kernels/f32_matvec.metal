@@ -9,8 +9,8 @@ struct MatvecArgs {
 };
 
 // One SIMD group per row. The 32 lanes take the row's float4s in turn, then add up.
-// note(johnkimec): only small F32 matrices exist (the shared expert's gate is 1 row of 2048), so
-// no R rows per SIMD group here.
+// note(johnkimec): only small F32 matrices exist (the shared expert's gate is 1 row of 2048, the
+// MoE router 16 rows of 2048), so no R rows per SIMD group here.
 kernel void f32_matvec(device const float4* w [[buffer(0)]],
                        device const float4* x [[buffer(1)]],
                        device float* y        [[buffer(2)]],
