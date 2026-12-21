@@ -39,3 +39,15 @@ kernel void silu_f32(device const float* x [[buffer(0)]],
         y[i] = v / (1.0f + exp(-v));
     }
 }
+
+// y[i] = silu(gate[i]) x up[i], the SwiGLU of an FFN.
+kernel void swiglu_f32(device const float* gate [[buffer(0)]],
+                       device const float* up   [[buffer(1)]],
+                       device float* y          [[buffer(2)]],
+                       constant EltArgs& e      [[buffer(3)]],
+                       uint i [[thread_position_in_grid]]) {
+    if (i < e.n) {
+        const float g = gate[i];
+        y[i] = (g / (1.0f + exp(-g))) * up[i];
+    }
+}

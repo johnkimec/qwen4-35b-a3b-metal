@@ -8,7 +8,7 @@
 // refs/tiny-metal/manifest.json), one per step. Today it runs the embedding and layer 0 up to the
 // FFN's input: the attention blend (build_hc_mix in llama.cpp's src/models/qwen4exp.cpp), the
 // whole DeltaNet block (build_layer_attn_linear), its hc_combine back into the streams, and the
-// FFN blend (build_hc_mix again). All in one command buffer per step.
+// FFN blend (build_hc_mix again), and the FFN's shared expert. All in one command buffer per step.
 // Each new kernel adds its stage here, with its output dumped under llama.cpp's name.
 
 #include "dump.h"
@@ -54,6 +54,7 @@ constexpr std::uint32_t kConvState = kConvTaps - 1; // inputs kept per channel b
 constexpr std::uint32_t kQ = kKHeads * kHeadDim;    // q channels, 2048 floats
 constexpr std::uint32_t kQk = 2 * kQ;               // q, then k, 4096 floats
 constexpr std::uint32_t kState = kVHeads * kHeadDim * kHeadDim; // 128 x 128 per v head, 2 MB
+constexpr std::uint32_t kShexpFf = 512; // qwen4exp.expert_shared_feed_forward_length
 
 constexpr std::uint32_t kNormThreads = 256; // per stream, 8 numbers each
 constexpr std::uint32_t kEltThreads = 256;
@@ -129,8 +130,8 @@ void dispatch_elementwise(MTL::ComputeCommandEncoder *enc, std::uint32_t n) {
     enc->dispatchThreads(MTL::Size(n, 1, 1), MTL::Size(std::min(n, kEltThreads), 1, 1));
 }
 
-// y = W x with an R = 1 matvec kernel (q8_0_matvec_r1 or bf16_matvec_r1), W at offset bytes into
-// weights (n_in in, n_rows out).
+// y = W x with an R = 1 matvec kernel (q8_0_matvec_r1, bf16_matvec_r1 or f32_matvec), W at offset
+// bytes into weights (n_in in, n_rows out).
 // note(johnkimec): R = 1, since these matrices are small (2 MB) and need every SIMD group they can
 // get (CONVENTIONS.md, matvec shape).
 void encode_matvec(MTL::ComputeCommandEncoder *enc, MTL::ComputePipelineState *pso,
@@ -297,7 +298,8 @@ int run_bringup(int argc, char **argv) {
         f.get_uint("qwen4exp.ssm.group_count") != kKHeads ||
         f.get_uint("qwen4exp.ssm.time_step_rank") != kVHeads ||
         f.get_uint("qwen4exp.ssm.inner_size") != kInner ||
-        f.get_uint("qwen4exp.ssm.conv_kernel") != kConvTaps) {
+        f.get_uint("qwen4exp.ssm.conv_kernel") != kConvTaps ||
+        f.get_uint("qwen4exp.expert_shared_feed_forward_length") != kShexpFf) {
         return qwen4::die("not a qwen4exp model with the expected widths");
     }
     const std::optional<double> eps = f.get_float("qwen4exp.attention.layer_norm_rms_epsilon");
@@ -325,6 +327,14 @@ int run_bringup(int argc, char **argv) {
     const Tensor &ffn_down_inject =
         need(f, "blk.0.hc_ffn_down_inject.weight", Type::BF16, kHc, kLowRank + kStreams);
     const Tensor &ffn_up = need(f, "blk.0.hc_ffn_up.weight", Type::BF16, kLowRank, kHc);
+
+    // Layer 0's shared expert, a SwiGLU FFN of width 512 with its own 1-row gate.
+    const Tensor &shexp_gate_w =
+        need(f, "blk.0.ffn_gate_shexp.weight", Type::Q8_0, kEmbd, kShexpFf);
+    const Tensor &shexp_up_w = need(f, "blk.0.ffn_up_shexp.weight", Type::Q8_0, kEmbd, kShexpFf);
+    const Tensor &shexp_down_w =
+        need(f, "blk.0.ffn_down_shexp.weight", Type::Q8_0, kShexpFf, kEmbd);
+    const Tensor &shexp_inp_w = need(f, "blk.0.ffn_gate_inp_shexp.weight", Type::F32, kEmbd, 1);
 
     // Layer 0's DeltaNet. attn_qkv_gate holds the q, k and v rows, then the z rows. ssm_beta_alpha
     // holds one beta row per v head, then one alpha row per v head.
@@ -364,9 +374,14 @@ int run_bringup(int argc, char **argv) {
     MTL::ComputePipelineState *gdn_out_gate =
         qwen4::make_pipeline(device, "deltanet.metal", "gdn_out_gate");
     MTL::ComputePipelineState *hc_post = qwen4::make_pipeline(device, "hc.metal", "hc_post");
+    MTL::ComputePipelineState *swiglu =
+        qwen4::make_pipeline(device, "elementwise.metal", "swiglu_f32");
+    MTL::ComputePipelineState *f32_matvec =
+        qwen4::make_pipeline(device, "f32_matvec.metal", "f32_matvec");
+    MTL::ComputePipelineState *shexp_gate = qwen4::make_pipeline(device, "ffn.metal", "shexp_gate");
     const std::vector<MTL::ComputePipelineState *> pipelines{
-        embed,       rms_norm,  mul,      scale,         silu,         matvec, hc_pre,
-        bf16_matvec, gdn_gates, gdn_conv, gdn_recurrent, gdn_out_gate, hc_post};
+        embed,     rms_norm, mul,           scale,        silu,    matvec, hc_pre,     bf16_matvec,
+        gdn_gates, gdn_conv, gdn_recurrent, gdn_out_gate, hc_post, swiglu, f32_matvec, shexp_gate};
     if (std::ranges::find(pipelines, nullptr) != pipelines.end()) {
         return 1;
     }
@@ -407,6 +422,12 @@ int run_bringup(int argc, char **argv) {
     // FFN's own hc_combine is renamed l_last by build_cvec), so two buffers alternating per block
     // fit, with hc_init dumped from x once l_last-0 overwrites streams.
     MTL::Buffer *combined = floats(kHc);
+    MTL::Buffer *sh_gate = floats(kShexpFf);
+    MTL::Buffer *sh_up = floats(kShexpFf);
+    MTL::Buffer *sh_swiglu = floats(kShexpFf);
+    MTL::Buffer *sh_out = floats(kEmbd);
+    MTL::Buffer *sh_inp = floats(2); // shared_expert_gate, then its sigmoid
+    MTL::Buffer *sh_gated = floats(kEmbd);
     const std::vector<MTL::Buffer *> buffers{weights,
                                              token,
                                              x,
@@ -437,7 +458,13 @@ int run_bringup(int argc, char **argv) {
                                              attn_norm,
                                              final_out,
                                              block_out,
-                                             combined};
+                                             combined,
+                                             sh_gate,
+                                             sh_up,
+                                             sh_swiglu,
+                                             sh_out,
+                                             sh_inp,
+                                             sh_gated};
     if (std::ranges::find(buffers, nullptr) != buffers.end()) {
         return qwen4::die("buffer allocation failed");
     }
@@ -459,6 +486,8 @@ int run_bringup(int argc, char **argv) {
     const NormArgs head_norm_args{kHeadDim, static_cast<float>(*eps)};
     const OutGateArgs out_gate_args{kInner, kHeadDim};
     const HcArgs post_args{kEmbd, kStreams};
+    const EltArgs swiglu_args{kShexpFf, 0.0F};
+    const EltArgs shexp_gate_args{kEmbd, 0.0F};
     const qwen4::Encode encode = [&](MTL::ComputeCommandEncoder *enc) {
         // Embedding: x, and the streams as 4 copies of it (hc_init).
         enc->setComputePipelineState(embed);
@@ -557,6 +586,32 @@ int run_bringup(int argc, char **argv) {
         // The FFN blend on hc_combine-0: norm-0.2, hc_norm-0.1, hc_inject-0.1, hc_gate-0.1,
         // hc_mixed-0.1.
         encode_hc_mix(enc, mix_pipelines, ffn_mix_w, combined, ffn_mix, static_cast<float>(*eps));
+
+        // Shared expert on hc_mixed-0.1: ffn_gate-0 and ffn_up-0 (2048 -> 512), ffn_swiglu-0,
+        // ffn_shexp-0 (512 -> 2048).
+        encode_matvec(enc, matvec, weights, shexp_gate_w.offset, ffn_mix.mixed, sh_gate, kEmbd,
+                      kShexpFf);
+        encode_matvec(enc, matvec, weights, shexp_up_w.offset, ffn_mix.mixed, sh_up, kEmbd,
+                      kShexpFf);
+        enc->setComputePipelineState(swiglu);
+        enc->setBuffer(sh_gate, 0, 0);
+        enc->setBuffer(sh_up, 0, 1);
+        enc->setBuffer(sh_swiglu, 0, 2);
+        enc->setBytes(&swiglu_args, sizeof(swiglu_args), 3);
+        dispatch_elementwise(enc, kShexpFf);
+        encode_matvec(enc, matvec, weights, shexp_down_w.offset, sh_swiglu, sh_out, kShexpFf,
+                      kEmbd);
+
+        // shared_expert_gate-0 (one number), its sigmoid, and ffn_shexp_gated-0.
+        encode_matvec(enc, f32_matvec, weights, shexp_inp_w.offset, ffn_mix.mixed, sh_inp, kEmbd,
+                      1);
+        enc->setComputePipelineState(shexp_gate);
+        enc->setBuffer(sh_out, 0, 0);
+        enc->setBuffer(sh_inp, 0, 1);
+        enc->setBuffer(sh_inp, sizeof(float), 2);
+        enc->setBuffer(sh_gated, 0, 3);
+        enc->setBytes(&shexp_gate_args, sizeof(shexp_gate_args), 4);
+        dispatch_elementwise(enc, kEmbd);
     };
 
     const auto data = [](MTL::Buffer *b) { return static_cast<const float *>(b->contents()); };
@@ -605,6 +660,13 @@ int run_bringup(int argc, char **argv) {
         dump.write(qwen4::layer_name("linear_attn_out", 0), data(block_out), {kEmbd});
         dump.write(qwen4::layer_name("hc_combine", 0), data(combined), {kStreams, kEmbd});
         dump_hc_mix(dump, ffn_mix);
+        dump.write(qwen4::layer_name("ffn_gate", 0), data(sh_gate), {kShexpFf});
+        dump.write(qwen4::layer_name("ffn_up", 0), data(sh_up), {kShexpFf});
+        dump.write(qwen4::layer_name("ffn_swiglu", 0), data(sh_swiglu), {kShexpFf});
+        dump.write(qwen4::layer_name("ffn_shexp", 0), data(sh_out), {kEmbd});
+        dump.write(qwen4::layer_name("shared_expert_gate", 0), data(sh_inp), {1});
+        dump.write(qwen4::layer_name("shared_expert_gate_sigmoid", 0), data(sh_inp) + 1, {1});
+        dump.write(qwen4::layer_name("ffn_shexp_gated", 0), data(sh_gated), {kEmbd});
         dump.write(qwen4::layer_name("new_state", 0), data(gdn_state),
                    {kVHeads, kHeadDim, kHeadDim});
     }
