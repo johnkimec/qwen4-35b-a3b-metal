@@ -7,7 +7,8 @@
 // Feeds the same input tokens as the reference (the prompt, then the generated tokens from
 // refs/tiny/manifest.json), one per step. Today it runs the embedding, layer 0's mixer blend
 // (build_hc_mix in llama.cpp's src/models/qwen4exp.cpp) and the start of layer 0's DeltaNet
-// (build_layer_attn_linear, up to the recurrent update), all in one command buffer per step.
+// (build_layer_attn_linear) and its hc_combine back into the streams, all in one command buffer
+// per step.
 // Each new kernel adds its stage here, with its output dumped under llama.cpp's name.
 
 #include "dump.h"
@@ -104,6 +105,12 @@ struct RecurrentArgs {
     std::uint32_t n_heads;
     std::uint32_t n_k_heads;
     float scale;
+};
+
+// Same layout as OutGateArgs in deltanet.metal.
+struct OutGateArgs {
+    std::uint32_t n;
+    std::uint32_t head_dim;
 };
 
 // The tensor called name, checked to be type with ne[0] = in and ne[1] = out. Throws if not.
@@ -233,6 +240,8 @@ int run_bringup(int argc, char **argv) {
     const Tensor &dt_w = need(f, "blk.0.ssm_dt.bias", Type::F32, kVHeads, 1);
     const Tensor &a_w = need(f, "blk.0.ssm_a", Type::F32, kVHeads, 1);
     const Tensor &conv_w = need(f, "blk.0.ssm_conv1d.weight", Type::F32, kConvTaps, kQkv);
+    const Tensor &ssm_norm_w = need(f, "blk.0.ssm_norm.weight", Type::F32, kHeadDim, 1);
+    const Tensor &ssm_out_w = need(f, "blk.0.ssm_out.weight", Type::Q8_0, kInner, kEmbd);
     std::printf("%s: %llu-token vocab, %zu steps\n", f.path.c_str(),
                 static_cast<unsigned long long>(vocab), tokens.size());
 
@@ -259,9 +268,12 @@ int run_bringup(int argc, char **argv) {
         qwen4::make_pipeline(device, "deltanet.metal", "gdn_conv");
     MTL::ComputePipelineState *gdn_recurrent =
         qwen4::make_pipeline(device, "deltanet.metal", "gdn_recurrent");
+    MTL::ComputePipelineState *gdn_out_gate =
+        qwen4::make_pipeline(device, "deltanet.metal", "gdn_out_gate");
+    MTL::ComputePipelineState *hc_post = qwen4::make_pipeline(device, "hc.metal", "hc_post");
     const std::vector<MTL::ComputePipelineState *> pipelines{
-        embed,  rms_norm,    mul,       scale,    silu,         matvec,
-        hc_pre, bf16_matvec, gdn_gates, gdn_conv, gdn_recurrent};
+        embed,       rms_norm,  mul,      scale,         silu,         matvec, hc_pre,
+        bf16_matvec, gdn_gates, gdn_conv, gdn_recurrent, gdn_out_gate, hc_post};
     if (std::ranges::find(pipelines, nullptr) != pipelines.end()) {
         return 1;
     }
@@ -294,10 +306,17 @@ int run_bringup(int argc, char **argv) {
     // window.
     MTL::Buffer *gdn_state = floats(kState);
     MTL::Buffer *attn_out = floats(kInner);
+    MTL::Buffer *attn_norm = floats(kInner);
+    MTL::Buffer *final_out = floats(kInner);
+    MTL::Buffer *block_out = floats(kEmbd);
+    // note(johnkimec): not streams in place, so hc_init still dumps the input. the layer loop
+    // will alternate two stream buffers.
+    MTL::Buffer *combined = floats(kHc);
     const std::vector<MTL::Buffer *> buffers{
-        weights,  token,      x,        streams,  norm,    hc_norm,   lo_inject,
-        lo,       gate,       mixed,    qkvz,     ba,      beta,      a_softplus,
-        gdn_gate, conv_state, conv_raw, conv_out, qk_norm, gdn_state, attn_out};
+        weights,   token,      x,         streams,  norm,    hc_norm,   lo_inject,
+        lo,        gate,       mixed,     qkvz,     ba,      beta,      a_softplus,
+        gdn_gate,  conv_state, conv_raw,  conv_out, qk_norm, gdn_state, attn_out,
+        attn_norm, final_out,  block_out, combined};
     if (std::ranges::find(buffers, nullptr) != buffers.end()) {
         return qwen4::die("buffer allocation failed");
     }
@@ -316,6 +335,9 @@ int run_bringup(int argc, char **argv) {
     const EltArgs l2_scale_args{kQk, 1.0F / std::sqrt(static_cast<float>(kHeadDim))};
     const RecurrentArgs recurrent_args{kVHeads, kKHeads,
                                        1.0F / std::sqrt(static_cast<float>(kHeadDim))};
+    const NormArgs head_norm_args{kHeadDim, static_cast<float>(*eps)};
+    const OutGateArgs out_gate_args{kInner, kHeadDim};
+    const HcArgs post_args{kEmbd, kStreams};
     const qwen4::Encode encode = [&](MTL::ComputeCommandEncoder *enc) {
         // Embedding: x, and the streams as 4 copies of it (hc_init).
         enc->setComputePipelineState(embed);
@@ -418,6 +440,34 @@ int run_bringup(int argc, char **argv) {
         enc->setBytes(&recurrent_args, sizeof(recurrent_args), 7);
         enc->dispatchThreadgroups(MTL::Size(kInner / kSimdGroups, 1, 1),
                                   MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
+
+        // norm-0.1: each head of attn_output RMS-normed on its own.
+        enc->setComputePipelineState(rms_norm);
+        enc->setBuffer(attn_out, 0, 0);
+        enc->setBuffer(attn_norm, 0, 1);
+        enc->setBytes(&head_norm_args, sizeof(head_norm_args), 2);
+        enc->dispatchThreadgroups(MTL::Size(kVHeads, 1, 1), MTL::Size(kHeadDim, 1, 1));
+
+        // final_output-0: times ssm_norm, times sigmoid(z).
+        enc->setComputePipelineState(gdn_out_gate);
+        enc->setBuffer(attn_norm, 0, 0);
+        enc->setBuffer(weights, ssm_norm_w.offset, 1);
+        enc->setBuffer(qkvz, std::size_t{kQkv} * sizeof(float), 2);
+        enc->setBuffer(final_out, 0, 3);
+        enc->setBytes(&out_gate_args, sizeof(out_gate_args), 4);
+        dispatch_elementwise(enc, kInner);
+
+        // linear_attn_out-0: back to the hidden size.
+        encode_matvec(enc, matvec, weights, ssm_out_w.offset, final_out, block_out, kInner, kEmbd);
+
+        // hc_combine-0: the block output added into each stream, weighted by hc_inject-0.
+        enc->setComputePipelineState(hc_post);
+        enc->setBuffer(streams, 0, 0);
+        enc->setBuffer(block_out, 0, 1);
+        enc->setBuffer(lo_inject, std::size_t{kLowRank} * sizeof(float), 2);
+        enc->setBuffer(combined, 0, 3);
+        enc->setBytes(&post_args, sizeof(post_args), 4);
+        dispatch_elementwise(enc, kHc);
     };
 
     const auto data = [](MTL::Buffer *b) { return static_cast<const float *>(b->contents()); };
@@ -465,6 +515,10 @@ int run_bringup(int argc, char **argv) {
         dump.write(qwen4::layer_name("state_predelta", 0), state_predelta.data(),
                    {kVHeads, kHeadDim, kHeadDim});
         dump.write(qwen4::layer_name("attn_output", 0), data(attn_out), {kVHeads, kHeadDim});
+        dump.write(qwen4::layer_name("norm", 0), data(attn_norm), {kVHeads, kHeadDim});
+        dump.write(qwen4::layer_name("final_output", 0), data(final_out), {kInner});
+        dump.write(qwen4::layer_name("linear_attn_out", 0), data(block_out), {kEmbd});
+        dump.write(qwen4::layer_name("hc_combine", 0), data(combined), {kStreams, kEmbd});
         dump.write(qwen4::layer_name("new_state", 0), data(gdn_state),
                    {kVHeads, kHeadDim, kHeadDim});
     }

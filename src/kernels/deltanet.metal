@@ -127,3 +127,25 @@ kernel void gdn_recurrent(device const float* q     [[buffer(0)]],
         out[row] = o * a.scale;
     }
 }
+
+// Same layout as OutGateArgs in tools/bringup.cpp.
+struct OutGateArgs {
+    uint n;        // numbers, all heads
+    uint head_dim; // numbers per head, the length of w
+};
+
+// y[i] = x[i] x w[i % head_dim] x sigmoid(z[i]), the gated norm's weight and output gate. x is the
+// RMS-normed attention output, w is ssm_norm (shared by every head). One thread per number.
+// note(johnkimec): sigmoid, not silu. the one numerical change from Qwen3.5's DeltaNet
+// (build_norm_gated in llama.cpp's qwen4exp.cpp).
+kernel void gdn_out_gate(device const float* x [[buffer(0)]],
+                         device const float* w [[buffer(1)]],
+                         device const float* z [[buffer(2)]],
+                         device float* y       [[buffer(3)]],
+                         constant OutGateArgs& a [[buffer(4)]],
+                         uint i [[thread_position_in_grid]]) {
+    if (i >= a.n) {
+        return;
+    }
+    y[i] = (x[i] * w[i % a.head_dim]) * (1.0f / (1.0f + exp(-z[i])));
+}

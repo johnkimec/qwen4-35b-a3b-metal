@@ -3,16 +3,21 @@
 Both dirs hold stepNNN/<name>.npy in dump_llama's layout (src/dump.h writes the engine side).
 Only tensors the engine wrote are compared, in the order llama.cpp computed them, so the first
 FAIL is where the engine first goes wrong. A tensor passes when its relative error
-|a - b| / |b| is at most --max-rel.
+|a - b| / |b| is at most --max-rel (1e-4 by default).
+
+The reference is refs/tiny-metal, dumped from llama.cpp's Metal backend, which keeps x in fp32
+inside matvecs as the engine does. refs/tiny (CPU backend) rounds x to Q8_0 or BF16 inside those
+dots and differs by up to ~1e-2, so against it only a loose --max-rel makes sense.
 
 Once the engine picks different experts than llama.cpp (ffn_moe_logits-*), everything after it
 differs by design. Those tensors are shown but only judged with --strict.
 
-The engine must run the same tokens as the reference (refs/tiny/manifest.json): step N feeds
-input token N.
+The engine must run the same tokens as the reference (refs/tiny-metal/manifest.json): step N
+feeds input token N.
 
-uv run python reference/compare_dump.py out/tiny refs/tiny
-uv run python reference/compare_dump.py out/tiny refs/tiny --step 0 --only 'norm|hc_'
+uv run python reference/compare_dump.py out/tiny refs/tiny-metal
+uv run python reference/compare_dump.py out/tiny refs/tiny-metal --step 0 --only 'norm|hc_'
+uv run python reference/compare_dump.py out/tiny refs/tiny --max-rel 1e-2
 """
 
 import argparse
@@ -43,7 +48,9 @@ def main() -> None:
     ap.add_argument("b", type=Path, help="reference dump dir (refs/tiny)")
     ap.add_argument("--step", type=int, help="compare one step only")
     ap.add_argument("--only", help="regex on tensor names")
-    ap.add_argument("--max-rel", type=float, default=1e-2)
+    # note(johnkimec): 1e-4 since Dec 20. the engine matches refs/tiny-metal to 4.9e-7 on layer 0,
+    # so 1e-4 leaves about 200x headroom and still catches real bugs that 1e-2 let through.
+    ap.add_argument("--max-rel", type=float, default=1e-4)
     ap.add_argument("--experts-k", type=int, default=8, help="experts per token")
     ap.add_argument("--strict", action="store_true", help="judge tensors after a routing flip too")
     args = ap.parse_args()

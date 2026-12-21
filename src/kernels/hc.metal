@@ -1,5 +1,5 @@
 // Hyper-connection steps around each block. hc_pre_gated mixes the residual streams into the
-// block's input.
+// block's input, hc_post adds the block's output back into each stream.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -26,4 +26,22 @@ kernel void hc_pre_gated(device const float* x    [[buffer(0)]],
         sum += x[j] * (1.0f / (1.0f + exp(-gate[j])));
     }
     mixed[i] = sum * (1.0f / float(a.n_streams));
+}
+
+// out[s][i] = residual[s][i] + block[i] x 2 sigmoid(inject[s]). Each stream adds the same block
+// output, scaled by its own weight. One thread per number of one stream (n_embd x n_streams).
+// note(johnkimec): 2 sigmoid centres the weights on 1, so a zero inject is a plain residual add
+// (build_hc_combine in llama.cpp's qwen4exp.cpp).
+kernel void hc_post(device const float* residual [[buffer(0)]],
+                    device const float* block    [[buffer(1)]],
+                    device const float* inject   [[buffer(2)]],
+                    device float* out            [[buffer(3)]],
+                    constant HcArgs& a           [[buffer(4)]],
+                    uint j [[thread_position_in_grid]]) {
+    if (j >= a.n_embd * a.n_streams) {
+        return;
+    }
+    const uint s = j / a.n_embd;
+    const float w = (1.0f / (1.0f + exp(-inject[s]))) * 2.0f;
+    out[j] = block[j % a.n_embd] * w + residual[j];
 }
