@@ -7,6 +7,25 @@ struct GateArgs {
     uint n_heads; // value heads
 };
 
+// log(1 + x) for x >= 0.
+// note(johnkimec): ggml_metal_log1p in ggml-metal/kernels/unary.metal. for small x, 1 + x drops the
+// low digits of x, so up to 1 this sums the series 2 (y + y^3 / 3 + y^5 / 5 + ...), y = x / (2 + x).
+inline float log1p_f32(float x) {
+    if (x > 1.0f) {
+        return precise::log(1.0f + x);
+    }
+    const float y = x / (2.0f + x);
+    const float y2 = y * y;
+    float p = 1.0f / 13.0f;
+    p = p * y2 + 1.0f / 11.0f;
+    p = p * y2 + 1.0f / 9.0f;
+    p = p * y2 + 1.0f / 7.0f;
+    p = p * y2 + 1.0f / 5.0f;
+    p = p * y2 + 1.0f / 3.0f;
+    p = p * y2 + 1.0f;
+    return 2.0f * y * p;
+}
+
 // The two numbers per value head h that steer its state update.
 //   beta[h] = sigmoid(ba[h]), how strongly this token writes into the state
 //   gate[h] = ssm_a[h] x softplus(ba[n_heads + h] + dt[h]), the log of how much the state decays
@@ -14,7 +33,7 @@ struct GateArgs {
 // head.
 // note(johnkimec): ssm_a is stored as -exp(A_log) (all 32 values negative in the tiny GGUF), so
 // gate is at most 0 and exp(gate) is a decay between 0 and 1.
-// note(johnkimec): softplus returns x above 20, as ggml's CPU op does.
+// note(johnkimec): softplus returns x above 20, as ggml's Metal and CPU ops do.
 kernel void gdn_gates(device const float* ba       [[buffer(0)]],
                       device const float* dt       [[buffer(1)]],
                       device const float* ssm_a    [[buffer(2)]],
@@ -28,7 +47,7 @@ kernel void gdn_gates(device const float* ba       [[buffer(0)]],
     }
     beta[h] = 1.0f / (1.0f + exp(-ba[h]));
     const float v = ba[a.n_heads + h] + dt[h];
-    const float sp = v > 20.0f ? v : log(1.0f + exp(v));
+    const float sp = v > 20.0f ? v : log1p_f32(precise::exp(v));
     a_softplus[h] = sp;
     gate[h] = sp * ssm_a[h];
 }
