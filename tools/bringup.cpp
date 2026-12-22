@@ -1,4 +1,4 @@
-// bringup: the engine as it is being built, one token at a time. Compares its greedy tokens with
+// bringup: the engine as it is being built. Compares its greedy tokens with
 // llama.cpp's, and can dump every tensor it computes for reference/compare_dump.py.
 //
 //   build/release/bin/bringup models/tiny/tiny-Q4_K_M.gguf refs/tiny-metal out/tiny
@@ -10,7 +10,8 @@
 //
 // Feeds the same input tokens as the reference (the prompt, then the generated tokens, from
 // refs/tiny-metal/manifest.json), one per step. With --generate only the prompt is fed, then the
-// engine's own greedy tokens, which must equal the reference's.
+// engine's own greedy tokens, which must equal the reference's. The prompt is then read in batches,
+// which dump no tensors but the logits after the prompt. --no-batch reads it one token at a time.
 //
 // The QSA layer rounds six tensors to f16, as the reference does. With --ref-f16-inputs the
 // reference's own values are rounded instead of the engine's, so an input error of 1e-6 cannot
@@ -138,8 +139,8 @@ constexpr std::uint32_t kPleTaps = 4;                       // qwen4exp.ple.conv
 constexpr std::uint32_t kPleHist = (kPleTaps - 1) * kPleNgram;
 constexpr float kPleMinAbs = 1e-6F; // clamp under the gate's square root, build_ple
 
-// With --batch the prompt is read in batches of this many tokens. What is left goes in one smaller
-// batch, or one token at a time if it is less than kBatchMin.
+// With --generate the prompt is read in batches of this many tokens. What is left goes in one
+// smaller batch, or one token at a time if it is less than kBatchMin.
 //
 // note(johnkimec): more tokens share more experts. of the 8 places of a run 3.2 are filled with 32
 // tokens, 4.1 with 64, 5.0 with 128 and 5.9 with 256.
@@ -2409,7 +2410,7 @@ struct Options {
     std::filesystem::path out;
     bool generate = false;
     bool ref_f16_inputs = false;
-    bool batch = false; // read the prompt in batches of up to kBatch tokens
+    bool batch = true; // with generate, read the prompt in batches of up to kBatch tokens
     bool profile = false;
     bool profile_kernels = false;
     std::optional<std::vector<std::uint32_t>> dump_layers; // empty for no dumps
@@ -2447,8 +2448,8 @@ std::optional<Options> parse_options(std::span<char *const> args) {
     for (const std::string_view a : args.subspan(1)) {
         if (a == "--generate") {
             o.generate = true;
-        } else if (a == "--batch") {
-            o.batch = true;
+        } else if (a == "--no-batch") {
+            o.batch = false;
         } else if (a == "--profile" || a == "--profile=kernels") {
             o.profile = true;
             o.profile_kernels = a != "--profile";
@@ -2466,7 +2467,7 @@ std::optional<Options> parse_options(std::span<char *const> args) {
         }
     }
     // note(johnkimec): not both. the reference's values only fit the reference's own tokens.
-    if (paths.size() != 3 || ((o.generate || o.batch) && o.ref_f16_inputs)) {
+    if (paths.size() != 3 || (o.generate && o.ref_f16_inputs)) {
         return std::nullopt;
     }
     o.model = paths[0];
@@ -2479,9 +2480,10 @@ int run_bringup(int argc, char **argv) {
     const std::optional<Options> opts =
         parse_options(std::span(argv, static_cast<std::size_t>(argc)));
     if (!opts) {
-        std::fprintf(stderr, "usage: bringup model.gguf refs_dir out_dir"
-                             " [--batch] [--generate | --ref-f16-inputs] [--dump-layers=0,3 | none]"
-                             " [--profile[=kernels]]\n");
+        std::fprintf(stderr,
+                     "usage: bringup model.gguf refs_dir out_dir"
+                     " [--generate [--no-batch] | --ref-f16-inputs] [--dump-layers=0,3 | none]"
+                     " [--profile[=kernels]]\n");
         return 2;
     }
     const bool generate = opts->generate;
@@ -2653,7 +2655,7 @@ int run_bringup(int argc, char **argv) {
     const HcMixBuffers head_mix = mix_buffers(floats); // norm, hc_norm, hc_gate, result_norm
     MTL::Buffer *logits = floats(static_cast<std::uint32_t>(vocab));
     std::optional<BatchBuffers> batch;
-    if (opts->batch) {
+    if (generate && opts->batch) {
         batch = batch_buffers(floats, config.n_experts);
     }
     if (std::ranges::find(buffers, nullptr) != buffers.end()) {

@@ -89,13 +89,15 @@ tiny-check: release refs/tiny-metal-greedy/manifest.json
 	rm -rf out/tiny-ref-f16 out/tiny-greedy
 	$(BRINGUP) $(TINY) refs/tiny-metal out/tiny-ref-f16 --ref-f16-inputs
 	$(UV) python reference/compare_dump.py out/tiny-ref-f16 refs/tiny-metal --all
-	$(BRINGUP) $(TINY) refs/tiny-metal-greedy out/tiny-greedy --generate
+	$(BRINGUP) $(TINY) refs/tiny-metal-greedy out/tiny-greedy --generate --no-batch
 
 router-check: release
 	$(UV) python tests/moe_router.py build/release/bin/moe_router
 
 REAL := models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
 PROMPTS := prose code korean
+# The one-token path. batch-check runs the same prompts in batches.
+BRINGUP_FLAGS := --no-batch
 
 # The real model against llama.cpp on metal, 64 greedy tokens for each prompt in reference/prompts.
 # A missing reference is made first.
@@ -110,15 +112,15 @@ real-check: release
 	  $(BRINGUP) $(REAL) refs/real-$$p out/real-$$p --generate $(BRINGUP_FLAGS); \
 	done
 
-# The same with one prompt of 1898 tokens, so the caches fill up to 1961 of their 2047 tokens. The
-# engine reads a prompt one token at a time, so this takes about a minute.
+# The same with one prompt of 1898 tokens, so the caches fill up to 1961 of their 2047 tokens. This
+# reads the prompt one token at a time, so it takes about a minute.
 long-check:
 	$(MAKE) real-check PROMPTS=long
 
-# Reading the prompt in batches (--batch) against one token at a time, on the tiny model, all within
-# rel 1e-4. Prompts of 259 tokens (256 in a batch, 3 on their own), 266, 267 and 271 (2, 2 and 3
-# indexer blocks and a rest), 288, 299 and 300. Then the real model must still give llama.cpp's
-# tokens on all 4 prompts.
+# Reading the prompt in batches (the default) against one token at a time, on the tiny model, all
+# within rel 1e-4. Prompts of 259 tokens (256 in a batch, 3 on their own), 266, 267 and 271 (2, 2
+# and 3 indexer blocks and a rest), 288, 299 and 300. Then the real model must still give
+# llama.cpp's tokens on all 4 prompts.
 # note(johnkimec): against our own one-token path, since llama.cpp rounds differently in batches.
 # note(johnkimec): the indexer's pooled keys are compared too, as the first generated token reads
 # them. the logits cannot show an error there while the mask keeps every block.
@@ -131,9 +133,9 @@ batch-check: release
 	      --filter '^$$'; \
 	  fi; \
 	  rm -rf $$out-one $$out; \
-	  $(BRINGUP) $(TINY) $$ref $$out-one --generate; \
-	  $(BRINGUP) $(TINY) $$ref $$out --generate --batch; \
+	  $(BRINGUP) $(TINY) $$ref $$out-one --generate --no-batch; \
+	  $(BRINGUP) $(TINY) $$ref $$out --generate; \
 	  $(UV) python reference/compare_dump.py $$out $$out-one --only '^logits$$'; \
 	  $(UV) python reference/compare_dump.py $$out $$out-one --step $$n --only '^indexer_k-3$$'; \
 	done
-	$(MAKE) real-check PROMPTS="$(PROMPTS) long" BRINGUP_FLAGS=--batch
+	$(MAKE) real-check PROMPTS="$(PROMPTS) long" BRINGUP_FLAGS=
