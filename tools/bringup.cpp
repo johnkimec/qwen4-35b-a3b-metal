@@ -104,13 +104,25 @@ constexpr std::uint32_t kIdxDim = 128;                   // attention.indexer.ke
 constexpr std::uint32_t kIdxTopK = 2048;                 // attention.indexer.top_k, tokens
 constexpr std::uint32_t kIdxBlock = 4;                   // attention.compress_ratios
 constexpr std::uint32_t kIdxQuery = kIdxHeads * kIdxDim; // 512 floats
-// note(johnkimec): cache rows, one per token. 256 is what llama.cpp allocates for the reference
-// runs, and its mask is dumped at that length.
-constexpr std::uint32_t kCells = 256;
-// note(johnkimec): llama.cpp pads the block list to 64 and always leaves one unused (kpool_pad in
-// llama-memory-hybrid-idx.cpp), so 64 rows last for 255 tokens.
-constexpr std::uint32_t kIdxRows = kCells / kIdxBlock;
+// Rows of the caches, one per token.
+constexpr std::uint32_t kCells = 2048;
 constexpr std::size_t kMaxTokens = kCells - 1;
+// A step only looks at the rows in use, in steps of 256 cells and 64 blocks. These are the lengths
+// of llama.cpp's mask and block list, and of the dumps.
+// note(johnkimec): get_n_kv in llama-kv-cache.cpp, and kpool_pad in llama-memory-hybrid-idx.cpp,
+// which always leaves one block row unused.
+constexpr std::uint32_t kCellStep = 256;
+constexpr std::uint32_t kBlockStep = 64;
+constexpr std::uint32_t round_up(std::uint32_t n, std::uint32_t step) {
+    return (n + step - 1) / step * step;
+}
+constexpr std::uint32_t active_cells(std::uint32_t n_tokens) {
+    return round_up(n_tokens, kCellStep);
+}
+constexpr std::uint32_t active_blocks(std::uint32_t n_tokens) {
+    return round_up((n_tokens / kIdxBlock) + 1, kBlockStep);
+}
+constexpr std::uint32_t kIdxRows = active_blocks(kMaxTokens); // 512
 // note(johnkimec): indexer_mask keeps every block. it needs a top-k once more than kIdxTopK tokens
 // of blocks can be full.
 static_assert(kIdxRows * kIdxBlock <= kIdxTopK);
@@ -133,7 +145,9 @@ constexpr std::uint32_t kEltThreads = 256;
 constexpr std::uint32_t kSimdGroups = 4; // per matvec threadgroup
 constexpr std::uint32_t kSimdWidth = 32;
 constexpr std::uint32_t kExpertRows = 4; // rows of an expert per set, R in q4k_matvec_id
-constexpr std::uint32_t kAttnGroups = 8; // SIMD groups per head in qsa_attn, 32 cells each
+constexpr std::uint32_t kAttnChunk = 32; // cells per SIMD group in qsa_attn
+// Floats one of them leaves for qsa_attn_merge, a head's weighted sum of v, then its max and sum.
+constexpr std::uint32_t kAttnPart = kAttnDim + 4;
 
 // Same layout as EmbedArgs in embed.metal.
 struct EmbedArgs {
@@ -449,6 +463,7 @@ struct Pipelines {
     MTL::ComputePipelineState *indexer_score;
     MTL::ComputePipelineState *indexer_mask;
     MTL::ComputePipelineState *qsa_attn;
+    MTL::ComputePipelineState *qsa_attn_merge;
     MTL::ComputePipelineState *attn_gate;
     MTL::ComputePipelineState *matvec_r8;
 };
@@ -720,16 +735,17 @@ struct QsaBuffers {
     MTL::Buffer *idx_norm;   // norm.3
     MTL::Buffer *idx_normed; // times indexer.k_norm
     MTL::Buffer *idx_new;    // indexer_pool_k_new
-    MTL::Buffer *idx_k;      // indexer_k, 64 x 128
+    MTL::Buffer *idx_k;      // indexer_k, up to 512 x 128
     MTL::Buffer *idx_q_raw;
     MTL::Buffer *idx_q_norm; // norm.4
     MTL::Buffer *idx_q_normed;
-    MTL::Buffer *idx_q;    // indexer_q
-    MTL::Buffer *score;    // indexer_score
-    MTL::Buffer *mask;     // indexer_sel and kq_mask_qsa
-    MTL::Buffer *pregate;  // attn_pregate
-    MTL::Buffer *gate_sig; // gate_sigmoid
-    MTL::Buffer *gated;    // attn_gated
+    MTL::Buffer *idx_q;      // indexer_q
+    MTL::Buffer *score;      // indexer_score
+    MTL::Buffer *mask;       // indexer_sel and kq_mask_qsa
+    MTL::Buffer *attn_parts; // what qsa_attn leaves for qsa_attn_merge
+    MTL::Buffer *pregate;    // attn_pregate
+    MTL::Buffer *gate_sig;   // gate_sigmoid
+    MTL::Buffer *gated;      // attn_gated
     F16Inputs f16;
 };
 
@@ -779,6 +795,7 @@ QsaBuffers qsa_buffers(const NewFloats &floats) {
         .idx_q = floats(kIdxQuery),
         .score = floats(kIdxRows),
         .mask = floats(kCells),
+        .attn_parts = floats(kQHeads * (kCells / kAttnChunk) * kAttnPart),
         .pregate = floats(kAttnOut),
         .gate_sig = floats(kAttnOut),
         .gated = floats(kAttnOut),
@@ -1140,6 +1157,7 @@ void encode_indexer(Encoder &enc, const Pipelines &p, const Weights &weights, co
                     const QsaBuffers &b, MTL::Buffer *x, const QsaStep &t) {
     const auto [eps, freq_base, pos] = t;
     const std::uint32_t n_blocks = (pos + 1) / kIdxBlock;
+    const std::uint32_t n_rows = active_blocks(pos + 1);
     const bool full = (pos + 1) % kIdxBlock == 0; // this token fills a block
     // note(johnkimec): when no block is full llama.cpp still pools one (set_input_kpool), row 0
     // four times at position 0, and stores it with row 0, whose pooled slot no block uses. it only
@@ -1179,7 +1197,7 @@ void encode_indexer(Encoder &enc, const Pipelines &p, const Weights &weights, co
     enc.setBuffer(b.idx_cache, 0, 0);
     enc.setBuffer(b.idx_k, 0, 1);
     enc.setBytes(&args, sizeof(args), 2);
-    dispatch_elementwise(enc, kIdxRows * kIdxDim);
+    dispatch_elementwise(enc, n_rows * kIdxDim);
 
     // indexer_q-N, 4 heads of 128, with norm-N.4 on the way.
     encode_matvec(enc, p.bf16_matvec, weights, *w.idx_q, x, b.idx_q_raw, kEmbd, kIdxQuery);
@@ -1193,12 +1211,12 @@ void encode_indexer(Encoder &enc, const Pipelines &p, const Weights &weights, co
     enc.setBuffer(b.idx_k, 0, 1);
     enc.setBuffer(b.score, 0, 2);
     enc.setBytes(&args, sizeof(args), 3);
-    enc.dispatchThreadgroups(MTL::Size(kIdxRows, 1, 1), MTL::Size(kSimdWidth, 1, 1));
+    enc.dispatchThreadgroups(MTL::Size(n_rows, 1, 1), MTL::Size(kSimdWidth, 1, 1));
     enc.setComputePipelineState(p.indexer_mask);
     enc.setBuffer(b.score, 0, 0);
     enc.setBuffer(b.mask, 0, 1);
     enc.setBytes(&args, sizeof(args), 2);
-    dispatch_elementwise(enc, kCells);
+    dispatch_elementwise(enc, active_cells(pos + 1));
 }
 
 // The QSA block (build_layer_attn), from layer.attn_mix.mixed to layer.block_out.
@@ -1231,17 +1249,23 @@ void encode_qsa(Encoder &enc, const Pipelines &p, const Weights &weights, const 
     // This token's row of the K/V cache, then attn_pregate-N over the rows the mask keeps.
     encode_store(enc, p, b.f16.k, b.k_cache, pos * kKv, kKv);
     encode_store(enc, p, b.f16.v, b.v_cache, pos * kKv, kKv);
-    const AttnArgs attn_args{kQHeads, kKvHeads, kAttnDim, kCells,
+    const std::uint32_t n_cells = active_cells(pos + 1);
+    const AttnArgs attn_args{kQHeads, kKvHeads, kAttnDim, n_cells,
                              1.0F / std::sqrt(static_cast<float>(kAttnDim))};
     enc.setComputePipelineState(p.qsa_attn);
     enc.setBuffer(b.f16.q, 0, 0);
     enc.setBuffer(b.k_cache, 0, 1);
     enc.setBuffer(b.v_cache, 0, 2);
     enc.setBuffer(b.mask, 0, 3);
-    enc.setBuffer(b.pregate, 0, 4);
+    enc.setBuffer(b.attn_parts, 0, 4);
     enc.setBytes(&attn_args, sizeof(attn_args), 5);
-    enc.dispatchThreadgroups(MTL::Size(kQHeads, 1, 1),
-                             MTL::Size(NS::UInteger{kAttnGroups} * kSimdWidth, 1, 1));
+    enc.dispatchThreadgroups(MTL::Size(n_cells / kAttnChunk / kSimdGroups, kQHeads, 1),
+                             MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
+    enc.setComputePipelineState(p.qsa_attn_merge);
+    enc.setBuffer(b.attn_parts, 0, 0);
+    enc.setBuffer(b.pregate, 0, 1);
+    enc.setBytes(&attn_args, sizeof(attn_args), 2);
+    enc.dispatchThreadgroups(MTL::Size(kQHeads, 1, 1), MTL::Size(kSimdWidth, 1, 1));
 
     // gate_sigmoid-N and attn_gated-N, then attn_output-N, back to the hidden size.
     enc.setComputePipelineState(p.attn_gate);
@@ -1516,11 +1540,13 @@ void dump_layer(qwen4::Dump &dump, const DeltaNetLayer &layer) {
                {kVHeads, kHeadDim, kHeadDim});
 }
 
-// Writes a QSA layer's 57 tensors.
+// Writes a QSA layer's 57 tensors after n_tokens tokens.
 // note(johnkimec): the repeats of norm are the attention blend, q, K, the pooled key, the indexer
 // query, then the FFN blend. Metal runs the q and K norms before the indexer's, though
 // build_layer_attn builds the indexer first.
-void dump_layer(qwen4::Dump &dump, const QsaLayer &layer) {
+void dump_layer(qwen4::Dump &dump, const QsaLayer &layer, std::uint32_t n_tokens) {
+    const std::uint32_t n_cells = active_cells(n_tokens);
+    const std::uint32_t n_rows = active_blocks(n_tokens);
     const auto write = [&](const char *name, MTL::Buffer *b,
                            std::initializer_list<std::int64_t> shape) {
         dump.write(qwen4::layer_name(name, layer.n), data(b), shape);
@@ -1542,11 +1568,11 @@ void dump_layer(qwen4::Dump &dump, const QsaLayer &layer) {
     write("norm", b.idx_norm, {kIdxDim});
     write("indexer_pool_k_new", b.idx_new, {kIdxDim});
     write("norm", b.idx_q_norm, {kIdxHeads, kIdxDim});
-    write("indexer_k", b.idx_k, {kIdxRows, 1, kIdxDim});
+    write("indexer_k", b.idx_k, {n_rows, 1, kIdxDim});
     write("indexer_q", b.idx_q, {kIdxHeads, kIdxDim});
-    write("indexer_score", b.score, {kIdxRows});
-    write("indexer_sel", b.mask, {kCells});
-    write("kq_mask_qsa", b.mask, {kCells});
+    write("indexer_score", b.score, {n_rows});
+    write("indexer_sel", b.mask, {n_cells});
+    write("kq_mask_qsa", b.mask, {n_cells});
     write("attn_pregate", b.pregate, {kAttnOut});
     write("gate_reshaped", b.gate, {kAttnOut});
     write("gate_sigmoid", b.gate_sig, {kAttnOut});
@@ -1904,6 +1930,7 @@ int run_bringup(int argc, char **argv) {
         .indexer_score = load("qsa.metal", "indexer_score"),
         .indexer_mask = load("qsa.metal", "indexer_mask"),
         .qsa_attn = load("qsa.metal", "qsa_attn"),
+        .qsa_attn_merge = load("qsa.metal", "qsa_attn_merge"),
         .attn_gate = load("qsa.metal", "attn_gate"),
         .matvec_r8 = load("q8_0_matvec.metal", "q8_0_matvec_r8"),
     };
@@ -2000,7 +2027,11 @@ int run_bringup(int argc, char **argv) {
             if (i == kPleLayer) {
                 dump_ple(dump, ple);
             }
-            std::visit([&](const auto &layer) { dump_layer(dump, layer); }, layers[i]);
+            if (const auto *deltanet = std::get_if<DeltaNetLayer>(&layers[i])) {
+                dump_layer(dump, *deltanet);
+            } else {
+                dump_layer(dump, std::get<QsaLayer>(layers[i]), pos + 1);
+            }
         }
         dump.write("h_nextn", data(last_streams), {kHc});
         dump.write("norm", data(head_mix.norm), {kStreams, kEmbd});

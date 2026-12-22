@@ -1,0 +1,135 @@
+// Gated DeltaNet, one token at a time (decode).
+#include <metal_stdlib>
+using namespace metal;
+
+// Same layout as GateArgs in tools/bringup.cpp.
+struct GateArgs {
+    uint n_heads; // value heads
+};
+
+// log(1 + x) for x >= 0.
+// note(johnkimec): ggml_metal_log1p in ggml-metal/kernels/unary.metal. for small x, 1 + x drops the
+// low digits of x, so up to 1 this sums the series 2 (y + y^3 / 3 + y^5 / 5 + ...), y = x / (2 + x).
+inline float log1p_f32(float x) {
+    if (x > 1.0f) {
+        return precise::log(1.0f + x);
+    }
+    const float y = x / (2.0f + x);
+    const float y2 = y * y;
+    float p = 1.0f / 13.0f;
+    p = p * y2 + 1.0f / 11.0f;
+    p = p * y2 + 1.0f / 9.0f;
+    p = p * y2 + 1.0f / 7.0f;
+    p = p * y2 + 1.0f / 5.0f;
+    p = p * y2 + 1.0f / 3.0f;
+    p = p * y2 + 1.0f;
+    return 2.0f * y * p;
+}
+
+// The two numbers per value head h that steer its state update.
+//   beta[h] = sigmoid(ba[h]), how strongly this token writes into the state
+//   gate[h] = ssm_a[h] x softplus(ba[n_heads + h] + dt[h]), the log of how much the state decays
+// ba is the ssm_beta_alpha matvec, beta for each head, then alpha for each head. One thread per
+// head.
+// note(johnkimec): ssm_a is stored as -exp(A_log) (all 32 values negative in the tiny GGUF), so
+// gate is at most 0 and exp(gate) is a decay between 0 and 1.
+// note(johnkimec): softplus returns x above 20, as ggml's Metal and CPU ops do.
+kernel void gdn_gates(device const float* ba       [[buffer(0)]],
+                      device const float* dt       [[buffer(1)]],
+                      device const float* ssm_a    [[buffer(2)]],
+                      device float* beta           [[buffer(3)]],
+                      device float* a_softplus     [[buffer(4)]],
+                      device float* gate           [[buffer(5)]],
+                      constant GateArgs& a         [[buffer(6)]],
+                      uint h [[thread_position_in_grid]]) {
+    if (h >= a.n_heads) {
+        return;
+    }
+    beta[h] = 1.0f / (1.0f + exp(-ba[h]));
+    const float v = ba[a.n_heads + h] + dt[h];
+    const float sp = v > 20.0f ? v : log1p_f32(precise::exp(v));
+    a_softplus[h] = sp;
+    gate[h] = sp * ssm_a[h];
+}
+
+// Same layout as ConvArgs in tools/bringup.cpp.
+struct ConvArgs {
+    uint n_channels; // q, k and v channels
+};
+
+// The short causal convolution over the last 4 inputs of each channel c, then silu.
+//   raw[c] = state[c][0] w[c][0] + state[c][1] w[c][1] + state[c][2] w[c][2] + x[c] w[c][3]
+//   out[c] = silu(raw[c])
+// state holds the 3 inputs before this token per channel, oldest first, and is moved on by one
+// in place (the oldest drops out, x[c] goes in last). w is ssm_conv1d, 4 taps per channel. One
+// thread per channel, so each thread owns its state row.
+// note(johnkimec): the taps are summed in order from the oldest, as ggml's CPU ssm_conv does.
+kernel void gdn_conv(device const float* x     [[buffer(0)]],
+                     device const float* w     [[buffer(1)]],
+                     device float* state       [[buffer(2)]],
+                     device float* raw         [[buffer(3)]],
+                     device float* out         [[buffer(4)]],
+                     constant ConvArgs& a      [[buffer(5)]],
+                     uint c [[thread_position_in_grid]]) {
+    if (c >= a.n_channels) {
+        return;
+    }
+    device float* s = state + ulong(c) * 3;
+    device const float* wc = w + ulong(c) * 4;
+    const float s0 = s[0];
+    const float s1 = s[1];
+    const float s2 = s[2];
+    const float xc = x[c];
+    float sum = 0.0f;
+    sum += s0 * wc[0];
+    sum += s1 * wc[1];
+    sum += s2 * wc[2];
+    sum += xc * wc[3];
+    raw[c] = sum;
+    out[c] = sum / (1.0f + exp(-sum));
+    s[0] = s1;
+    s[1] = s2;
+    s[2] = xc;
+}
+
+// Same layout as RecurrentArgs in tools/bringup.cpp.
+struct RecurrentArgs {
+    uint n_heads;   // value heads
+    uint n_k_heads; // q and k heads
+    float scale;    // 1 / sqrt(head size)
+};
+
+// The gated delta rule for one token. Each value head h keeps a 128 x 128 state M, stored as
+// M[j][i] with j over v and i over k (ggml's layout), and reads q and k head h % n_k_heads.
+//   M      = M x exp(gate[h])
+//   d[j]   = (v[j] - M[j] . k) x beta[h]
+//   M[j]  += k x d[j]
+//   out[j] = (M[j] . q) x scale
+// Each row j only needs its own d[j], so one SIMD group runs one row, 4 numbers per lane, and
+// writes the row back in place.
+// note(johnkimec): 128 numbers per head is 32 lanes x one float4, so the kernel works for head
+// size 128 only (qwen4exp.ssm.state_size).
+// note(johnkimec): q and k heads are tiled (h % 16, not h / 2), as in ggml's CPU
+// gated_delta_net, after the converter's V head reorder.
+kernel void gdn_recurrent(device const float* q     [[buffer(0)]],
+                          device const float* k     [[buffer(1)]],
+                          device const float* v     [[buffer(2)]],
+                          device const float* gate  [[buffer(3)]],
+                          device const float* beta  [[buffer(4)]],
+                          device float* state       [[buffer(5)]],
+                          device float* out         [[buffer(6)]],
+                          constant RecurrentArgs& a [[buffer(7)]],
+                          uint tg   [[threadgroup_position_in_grid]],
+                          uint sg   [[simdgroup_index_in_threadgroup]],
+                          uint n_sg [[simdgroups_per_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint kDim = 128;
+    const uint row = tg * n_sg + sg;
+    if (row >= a.n_heads * kDim) {
+        return;
+    }
+    const uint h = row / kDim;
+    const uint j = row % kDim;
+    const uint kh = h % a.n_k_heads;
+
+    device float4* m_row = reinterpret_cast<device float4*>(state + ulong(row) * kDim) + lane;

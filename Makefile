@@ -4,7 +4,7 @@ PYTHON_DIRS := src tests background
 
 .PHONY: check format-check lint typecheck build format lint-fix \
 	format-check-python format-check-cpp lint-python lint-cpp release clean hf-check tiny-check \
-	router-check real-check
+	router-check real-check long-check
 
 check: format-check lint typecheck
 
@@ -109,3 +109,8 @@ real-check: release
 	  fi; \
 	  $(BRINGUP) $(REAL) refs/real-$$p out/real-$$p --generate; \
 	done
+
+# The same with one prompt of 1898 tokens, so the caches fill up to 1961 of their 2047 tokens. The
+# engine reads a prompt one token at a time, so this takes about a minute.
+long-check:
+	$(MAKE) real-check PROMPTS=long
