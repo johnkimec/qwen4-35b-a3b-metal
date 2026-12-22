@@ -115,20 +115,25 @@ real-check: release
 long-check:
 	$(MAKE) real-check PROMPTS=long
 
-# Reading the prompt in batches (--batch) against one token at a time. The tiny model's logits after
-# prompts of 288 tokens (whole batches only) and 300 (12 more tokens on their own) must be within
-# rel 1e-4, then the real model must still give llama.cpp's tokens on all 4 prompts.
+# Reading the prompt in batches (--batch) against one token at a time, on the tiny model, all within
+# rel 1e-4. Prompts of 259 tokens (256 in a batch, 3 on their own), 266, 267 and 271 (2, 2 and 3
+# indexer blocks and a rest), 288, 299 and 300. Then the real model must still give llama.cpp's
+# tokens on all 4 prompts.
 # note(johnkimec): against our own one-token path, since llama.cpp rounds differently in batches.
+# note(johnkimec): the indexer's pooled keys are compared too, as the first generated token reads
+# them. the logits cannot show an error there while the mask keeps every block.
 batch-check: release
-	@set -e; for n in 288 300; do \
+	@set -e; for n in 259 266 267 271 288 299 300; do \
 	  ref=refs/tiny-batch-$$n; out=out/tiny-batch-$$n; \
 	  if [ ! -f $$ref/manifest.json ]; then \
 	    head -n $$n refs/real-long/tokens.txt > out/tokens-$$n.txt; \
-	    $(DUMP_LLAMA) -m $(TINY) -o $$ref --tokens out/tokens-$$n.txt -n 8 -ngl 99 --filter '^$$'; \
+	    $(DUMP_LLAMA) -m $(TINY) -o $$ref --tokens out/tokens-$$n.txt -n 8 -ngl 99 \
+	      --filter '^$$'; \
 	  fi; \
 	  rm -rf $$out-one $$out; \
 	  $(BRINGUP) $(TINY) $$ref $$out-one --generate; \
 	  $(BRINGUP) $(TINY) $$ref $$out --generate --batch; \
 	  $(UV) python reference/compare_dump.py $$out $$out-one --only '^logits$$'; \
+	  $(UV) python reference/compare_dump.py $$out $$out-one --step $$n --only '^indexer_k-3$$'; \
 	done
 	$(MAKE) real-check PROMPTS="$(PROMPTS) long" BRINGUP_FLAGS=--batch

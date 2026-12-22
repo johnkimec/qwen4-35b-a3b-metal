@@ -171,7 +171,10 @@ kernel void gdn_out_gate(device const float* x [[buffer(0)]],
 
 // The same steps for a batch of tokens. Every buffer but the states holds one token after the
 // other, and the arithmetic is that of the kernels above.
-constant uint kAhead = 8; // tokens read before the first is used, n_tokens is a multiple
+// note(johnkimec): the last turn may read and write past the batch's last token, up to a multiple
+// of 8. the buffers have room for that, and nothing reads those places. the states must not see
+// them.
+constant uint kAhead = 8; // tokens read before the first is used
 #define UNROLL _Pragma("clang loop unroll(full)")
 
 // gdn_gates. One thread per token and head.
@@ -227,8 +230,9 @@ kernel void gdn_conv_batch(device const float* x      [[buffer(0)]],
             sum += in[i + 3] * wc[3];
             out[(t0 + i) * stride] = sum / (1.0f + exp(-sum));
         }
+        const uint n = min(kAhead, a.n_tokens - t0);
         UNROLL for (uint k = 0; k < 3; ++k) {
-            in[k] = in[kAhead + k];
+            in[k] = in[n + k];
         }
     }
     UNROLL for (uint k = 0; k < 3; ++k) {
@@ -278,6 +282,9 @@ kernel void gdn_recurrent_batch(device const float4* qk   [[buffer(0)]],
             write[i] = beta[t * a.n_heads + h];
         }
         UNROLL for (uint i = 0; i < kAhead; ++i) {
+            if (t0 + i >= a.n_tokens) {
+                break;
+            }
             m *= exp(decay[i]);
             const float d = (vt[i] - simd_sum(dot(m, k[i]))) * write[i];
             m += k[i] * d;

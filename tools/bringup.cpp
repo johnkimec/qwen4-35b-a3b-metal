@@ -139,15 +139,20 @@ constexpr std::uint32_t kPleHist = (kPleTaps - 1) * kPleNgram;
 constexpr float kPleMinAbs = 1e-6F; // clamp under the gate's square root, build_ple
 
 // With --batch the prompt is read in batches of this many tokens. What is left goes in one smaller
-// batch, a multiple of kBatchStep, then one token at a time.
+// batch, or one token at a time if it is less than kBatchMin.
+//
 // note(johnkimec): more tokens share more experts. of the 8 places of a run 3.2 are filled with 32
 // tokens, 4.1 with 64, 5.0 with 128 and 5.9 with 256.
 constexpr std::uint32_t kBatch = 256;
 constexpr std::uint32_t kBatchStep = 32; // tokens per matmul threadgroup
+// note(johnkimec): a batch of 4 takes as long as 4 tokens one at a time, about 100 ms as the first
+// of a prompt, and one of 5 or more is faster.
+constexpr std::uint32_t kBatchMin = 5;
 constexpr std::uint32_t kMaxRun = 8; // choices of one expert taken together, as in q4k_matvec.metal
-// note(johnkimec): so all tokens of a batch have the same number of active cells, and the batch
-// fills whole indexer blocks.
-static_assert(kCellStep % kBatch == 0 && kBatch % kBatchStep == 0 && kBatchStep % kIdxBlock == 0);
+// note(johnkimec): only the last batch of a prompt is smaller. so every batch starts at a multiple
+// of kBatch, where an indexer block starts, and all its tokens have the same number of active
+// cells.
+static_assert(kCellStep % kBatch == 0 && kBatch % kBatchStep == 0 && kBatch % kIdxBlock == 0);
 
 constexpr std::size_t kDumpAllLayers = 4; // the tiny model's, dumped if not told otherwise
 
@@ -1693,9 +1698,9 @@ BatchBuffers batch_buffers(const NewFloats &floats, std::uint32_t n_experts) {
     };
 }
 
-// Records a batch of n_tokens tokens (a multiple of 32), the first at position pos. The same steps
-// as the one-token functions above, in the same order, on every token. Only what a batch has to do
-// in order is written differently, the recurrence and the two convs, and the kernels do that.
+// Records a batch of n_tokens tokens, the first at position pos. The same steps as the one-token
+// functions above, in the same order, on every token. Only what a batch has to do in order is
+// written differently, the recurrence and the two convs, and the kernels do that.
 class BatchEncoder {
   public:
     BatchEncoder(Encoder &enc, const Pipelines &p, const Weights &weights, const BatchBuffers &b,
@@ -1780,9 +1785,9 @@ class BatchEncoder {
         enc_.setBuffer(x, 0, 1);
         enc_.setBuffer(y, 0, 2);
         enc_.setBytes(&args, sizeof(args), 3);
-        enc_.dispatchThreadgroups(
-            MTL::Size((args.n_rows + kSimdWidth - 1) / kSimdWidth, n_ / kBatchStep, 1),
-            MTL::Size(NS::UInteger{kMatmulGroups} * kSimdWidth, 1, 1));
+        enc_.dispatchThreadgroups(MTL::Size((args.n_rows + kSimdWidth - 1) / kSimdWidth,
+                                            (n_ + kBatchStep - 1) / kBatchStep, 1),
+                                  MTL::Size(NS::UInteger{kMatmulGroups} * kSimdWidth, 1, 1));
     }
 
     // RMS norm of each group of dim numbers, n_groups in all.
@@ -1811,16 +1816,23 @@ class BatchEncoder {
         dispatch_elementwise(enc_, args.n);
     }
 
-    // The first 64 numbers of each head turned to the row's position. The n_rows rows are spread
-    // evenly over the batch, one per token or one per indexer block.
+    // The rows rope turns and the tokens from one to the next, 1 for a row per token, kIdxBlock for
+    // one per indexer block.
+    struct RopeRows {
+        std::uint32_t n;
+        std::uint32_t pos_step;
+    };
+
+    // The first 64 numbers of each head turned to the row's position. The first row is at the
+    // batch's first position.
     void rope(MTL::Buffer *x, MTL::Buffer *y, std::uint32_t n, std::uint32_t dim,
-              std::uint32_t n_rows) {
-        const RopeBatchArgs args{n, dim, kRopeDims, t_.freq_base, t_.pos, n_ / n_rows};
+              const RopeRows &rows) {
+        const RopeBatchArgs args{n, dim, kRopeDims, t_.freq_base, t_.pos, rows.pos_step};
         enc_.setComputePipelineState(p_.rope_batch);
         enc_.setBuffer(x, 0, 0);
         enc_.setBuffer(y, 0, 1);
         enc_.setBytes(&args, sizeof(args), 2);
-        dispatch_elementwise(enc_, n_rows * n);
+        dispatch_elementwise(enc_, rows.n * n);
     }
 
     // build_hc_mix, encode_hc_mix for one token. Reads in, leaves b.mixed and b.low.
@@ -1938,9 +1950,14 @@ class BatchEncoder {
         };
         matmul(*w.idx_k, b_.mixed, b_.idx_raw);
         run(p_.indexer_store_batch, b_.idx_raw, cache.idx_cache, n_ * kIdxDim);
+        // A block the batch leaves open is pooled by the one-token path, with the token that fills
+        // it.
+        if (n_blocks == 0) {
+            return;
+        }
         run(p_.indexer_pool_batch, cache.idx_cache, b_.idx_pool, n_blocks * kIdxDim);
         norm_mul(*w.idx_k_norm, b_.idx_pool, b_.idx_pool, 1, kIdxDim, n_blocks);
-        rope(b_.idx_pool, b_.idx_rope, kIdxDim, kIdxDim, n_blocks);
+        rope(b_.idx_pool, b_.idx_rope, kIdxDim, kIdxDim, {.n = n_blocks, .pos_step = kIdxBlock});
         run(p_.indexer_store_pool_batch, b_.idx_rope, cache.idx_cache, n_blocks * kIdxDim);
     }
 
@@ -1961,8 +1978,8 @@ class BatchEncoder {
         dispatch_elementwise(enc_, n_ * kAttnOut);
         norm_mul(*w.q_norm, b_.q, b_.q, kQHeads, kAttnDim, n_);
         norm_mul(*w.k_norm, b_.k, b_.k, kKvHeads, kAttnDim, n_);
-        rope(b_.q, b_.q_rope, kAttnOut, kAttnDim, n_);
-        rope(b_.k, b_.k_rope, kKv, kAttnDim, n_);
+        rope(b_.q, b_.q_rope, kAttnOut, kAttnDim, {.n = n_, .pos_step = 1});
+        rope(b_.k, b_.k_rope, kKv, kAttnDim, {.n = n_, .pos_step = 1});
 
         // Every token's row of the caches first, then all queries.
         encode_store(enc_, p_, b_.k_rope, cache.k_cache, t_.pos * kKv, n_ * kKv);
@@ -2761,9 +2778,9 @@ int run_bringup(int argc, char **argv) {
     std::size_t first = 0; // the first step that runs on its own
     // The batches of the prompt. top has no entry for their tokens, except for the last one of the
     // prompt.
-    while (batch && first + kBatchStep <= ref.prompt.size()) {
+    while (batch && ref.prompt.size() - first >= kBatchMin) {
         const std::size_t left = ref.prompt.size() - first;
-        const std::size_t n = std::min<std::size_t>(kBatch, left - (left % kBatchStep));
+        const std::size_t n = std::min<std::size_t>(kBatch, left);
         const auto pos = static_cast<std::uint32_t>(first);
         std::memcpy(batch->tokens->contents(), &tokens[first], n * sizeof(std::uint32_t));
         for (std::size_t t = 0; t < n; ++t) {

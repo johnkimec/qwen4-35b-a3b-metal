@@ -65,6 +65,8 @@ struct RowF32 {
 // times as long. every matrix of the model is within about 10% of its best size this way.
 // note(johnkimec): the threadgroup memory is sized by kSg, since every threadgroup reserves all of
 // it. 32 KB for threadgroups of 1 SIMD group made the large matrices 3 to 4 times slower.
+// note(johnkimec): with fewer than 32 tokens left the rest of the 32 are worked out too, from
+// whatever x holds there. y has room for them and nothing reads them.
 // note(johnkimec): follows kernel_mul_mm (ggml-metal/kernels/mul_mm.metal), except that it unpacks
 // to fp32. llama.cpp unpacks Q8_0 to half, which rounds every weight.
 template <typename Row>
