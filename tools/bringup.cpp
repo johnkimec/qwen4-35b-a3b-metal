@@ -3,14 +3,18 @@
 //
 //   build/release/bin/bringup models/tiny/tiny-Q4_K_M.gguf refs/tiny-metal out/tiny
 //   uv run python reference/compare_dump.py out/tiny refs/tiny-metal
+//   build/release/bin/bringup model.gguf refs_dir out_dir --generate
 //
 // Feeds the same input tokens as the reference (the prompt, then the generated tokens, from
-// refs/tiny-metal/manifest.json), one per step. Today it runs the embedding, the n-gram embedding
-// (build_inp_ple) and layers 0 and 1. A layer is the attention blend (build_hc_mix in llama.cpp's
-// src/models/qwen4exp.cpp), the DeltaNet block (build_layer_attn_linear), its hc_combine into the
-// streams, the FFN blend (build_hc_mix again), the MoE FFN (build_layer_ffn) and its hc_combine.
-// Layer 1 starts with PLE (build_ple), which adds to its input streams. All in one command buffer
-// per step. Each new kernel adds its stage here, with its output dumped under llama.cpp's name.
+// refs/tiny-metal/manifest.json), one per step. With --generate only the prompt is fed, then the
+// engine's own greedy tokens, which must equal the reference's.
+//
+// Runs the whole tiny model: the embedding, the n-gram embedding (build_inp_ple in llama.cpp's
+// src/models/qwen4exp.cpp), layers 0 to 3, the final mix and the LM head. A layer is the attention
+// blend (build_hc_mix), its block, hc_combine into the streams, the FFN blend (build_hc_mix again),
+// the MoE FFN (build_layer_ffn) and its hc_combine. The block is DeltaNet (build_layer_attn_linear)
+// in layers 0 to 2 and QSA (build_layer_attn) in layer 3. Layer 1 starts with PLE (build_ple),
+// which adds to its input streams. All in one command buffer per step.
 
 #include "dump.h"
 #include "gguf.h"
@@ -26,6 +30,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -66,6 +71,32 @@ constexpr std::uint32_t kExpertsUsed = 8; // qwen4exp.expert_used_count
 // build_moe_ffn (src/llama-graph.cpp) clamps the chosen weights' sum to the smallest normal f16 and
 // does not scale them.
 constexpr float kMinWeightSum = 6.103515625e-5F;
+
+constexpr std::uint32_t kLayers = 4; // qwen4exp.block_count of the tiny model, 3 DeltaNet + 1 QSA
+
+// Layer 3, a QSA layer (attention with a sparse indexer).
+constexpr std::uint32_t kQHeads = 16;                    // qwen4exp.attention.head_count
+constexpr std::uint32_t kKvHeads = 2;                    // qwen4exp.attention.head_count_kv
+constexpr std::uint32_t kAttnDim = 256;                  // qwen4exp.attention.key_length
+constexpr std::uint32_t kAttnOut = kQHeads * kAttnDim;   // 4096 floats
+constexpr std::uint32_t kQFull = 2 * kAttnOut;           // query and gate, 8192 floats
+constexpr std::uint32_t kKv = kKvHeads * kAttnDim;       // K or V of one token, 512 floats
+constexpr std::uint32_t kRopeDims = 64;                  // qwen4exp.rope.dimension_count
+constexpr std::uint32_t kIdxHeads = 4;                   // attention.indexer.head_count
+constexpr std::uint32_t kIdxDim = 128;                   // attention.indexer.key_length
+constexpr std::uint32_t kIdxTopK = 2048;                 // attention.indexer.top_k, tokens
+constexpr std::uint32_t kIdxBlock = 4;                   // attention.compress_ratios
+constexpr std::uint32_t kIdxQuery = kIdxHeads * kIdxDim; // 512 floats
+// note(johnkimec): cache rows, one per token. 256 is what llama.cpp allocates for the reference
+// runs, and its mask is dumped at that length.
+constexpr std::uint32_t kCells = 256;
+// note(johnkimec): llama.cpp pads the block list to 64 and always leaves one unused (kpool_pad in
+// llama-memory-hybrid-idx.cpp), so 64 rows last for 255 tokens.
+constexpr std::uint32_t kIdxRows = kCells / kIdxBlock;
+constexpr std::size_t kMaxTokens = kCells - 1;
+// note(johnkimec): indexer_mask keeps every block. it needs a top-k once more than kIdxTopK tokens
+// of blocks can be full.
+static_assert(kIdxRows * kIdxBlock <= kIdxTopK);
 
 constexpr int kPleLayer = 1;              // the only entry of qwen4exp.ple.layers
 constexpr std::uint32_t kPleNgram = 3;    // qwen4exp.ple.ngram_size, tokens hashed together
@@ -180,6 +211,54 @@ struct PleConvArgs {
 // note(johnkimec): ple_conv has its 4 taps, dilation 3 and 9-token history written in.
 static_assert(kPleTaps == 4 && kPleNgram == 3 && kPleHist == 9);
 
+// Same layout as SplitArgs in qsa.metal.
+struct SplitArgs {
+    std::uint32_t n_heads;
+    std::uint32_t head_dim;
+};
+
+// Same layout as MulHeadArgs in qsa.metal.
+struct MulHeadArgs {
+    std::uint32_t n;
+    std::uint32_t head_dim;
+};
+
+// Same layout as RopeArgs in qsa.metal.
+struct RopeArgs {
+    std::uint32_t n;
+    std::uint32_t head_dim;
+    std::uint32_t n_rot;
+    float freq_base;
+    float pos;
+};
+
+// Same layout as StoreArgs in qsa.metal.
+struct StoreArgs {
+    std::uint32_t n;
+    std::uint32_t n_zero;
+};
+
+// Same layout as IndexerArgs in qsa.metal.
+struct IndexerArgs {
+    std::uint32_t dim;
+    std::uint32_t n_heads;
+    std::uint32_t block;
+    std::uint32_t n_blocks;
+    std::uint32_t cell;
+    std::uint32_t pool_first;
+    std::uint32_t pool_step;
+    float scale;
+};
+
+// Same layout as AttnArgs in qsa.metal.
+struct AttnArgs {
+    std::uint32_t n_heads;
+    std::uint32_t n_kv_heads;
+    std::uint32_t head_dim;
+    std::uint32_t n_cells;
+    float scale;
+};
+
 // The constants of the PLE n-gram hash, from the GGUF's qwen4exp.ple keys. Head h owns vocab[h]
 // rows of per_layer_token_embd, starting at row offset[h].
 struct PleHash {
@@ -266,10 +345,11 @@ void dispatch_elementwise(MTL::ComputeCommandEncoder *enc, std::uint32_t n) {
     enc->dispatchThreads(MTL::Size(n, 1, 1), MTL::Size(std::min(n, kEltThreads), 1, 1));
 }
 
-// y = W x with an R = 1 matvec kernel (q8_0_matvec_r1, bf16_matvec_r1 or f32_matvec), W at offset
-// bytes into weights (n_in in, n_rows out).
-// note(johnkimec): R = 1, since these matrices are small (2 MB) and need every SIMD group they can
-// get (CONVENTIONS.md, matvec shape).
+// y = W x with a matvec kernel (q8_0, bf16 or f32), W at offset bytes into weights (n_in in, n_rows
+// out). R is the rows per SIMD group the kernel was built for.
+// note(johnkimec): R = 1 but for the LM head, since the other matrices are small (2 to 17 MB) and
+// need every SIMD group they can get (CONVENTIONS.md, matvec shape).
+template <std::uint32_t R = 1>
 void encode_matvec(MTL::ComputeCommandEncoder *enc, MTL::ComputePipelineState *pso,
                    MTL::Buffer *weights, std::uint64_t offset, MTL::Buffer *x, MTL::Buffer *y,
                    std::uint32_t n_in, std::uint32_t n_rows) {
@@ -279,19 +359,22 @@ void encode_matvec(MTL::ComputeCommandEncoder *enc, MTL::ComputePipelineState *p
     enc->setBuffer(x, 0, 1);
     enc->setBuffer(y, 0, 2);
     enc->setBytes(&args, sizeof(args), 3);
-    const std::uint32_t groups = (n_rows + kSimdGroups - 1) / kSimdGroups;
+    const std::uint32_t rows_per_group = kSimdGroups * R;
+    const std::uint32_t groups = (n_rows + rows_per_group - 1) / rows_per_group;
     enc->dispatchThreadgroups(MTL::Size(groups, 1, 1),
                               MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
 }
 
-// The weights of one build_hc_mix. down_inject holds 256 low-rank down rows, then one inject row
-// per stream. Offsets are into weights. matvec is the pipeline for down_inject's and up's type.
+// The weights of one build_hc_mix. down_inject holds 256 low-rank down rows, then n_inject inject
+// rows (one per stream, none in the final mix). Offsets are into weights. matvec is the pipeline
+// for down_inject's and up's type.
 struct HcMixWeights {
     MTL::Buffer *weights;
     std::uint64_t gamma;
     std::uint64_t down_inject;
     std::uint64_t up;
     MTL::ComputePipelineState *matvec;
+    std::uint32_t n_inject = kStreams;
 };
 
 // The outputs of one build_hc_mix, each dumped under llama.cpp's name. lo_inject holds lo (256),
@@ -329,6 +412,17 @@ struct Pipelines {
     MTL::ComputePipelineState *ple_lookup;
     MTL::ComputePipelineState *ple_gate_value;
     MTL::ComputePipelineState *ple_conv;
+    MTL::ComputePipelineState *split_q_gate;
+    MTL::ComputePipelineState *mul_head;
+    MTL::ComputePipelineState *rope;
+    MTL::ComputePipelineState *store_f16;
+    MTL::ComputePipelineState *indexer_pool;
+    MTL::ComputePipelineState *indexer_gather;
+    MTL::ComputePipelineState *indexer_score;
+    MTL::ComputePipelineState *indexer_mask;
+    MTL::ComputePipelineState *qsa_attn;
+    MTL::ComputePipelineState *attn_gate;
+    MTL::ComputePipelineState *matvec_r8;
 };
 
 // build_hc_mix: the 4 residual streams in, the block's input (mixed) and the inject weights out.
@@ -336,7 +430,7 @@ void encode_hc_mix(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const Hc
                    MTL::Buffer *streams, const HcMixBuffers &b, float eps) {
     const NormArgs norm_args{kEmbd, eps};
     const EltArgs mul_args{kHc, 0.0F};
-    const EltArgs scale_args{kLowRank + kStreams, 1.0F / kStreams};
+    const EltArgs scale_args{kLowRank + w.n_inject, 1.0F / kStreams};
     const EltArgs silu_args{kLowRank, 0.0F};
     const HcArgs hc_args{kEmbd, kStreams};
 
@@ -357,12 +451,12 @@ void encode_hc_mix(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const Hc
 
     // lo (rows 0 to 255) and hc_inject (rows 256 to 259) from one matvec, all times 1/4.
     encode_matvec(enc, w.matvec, w.weights, w.down_inject, b.hc_norm, b.lo_inject, kHc,
-                  kLowRank + kStreams);
+                  kLowRank + w.n_inject);
     enc->setComputePipelineState(p.scale);
     enc->setBuffer(b.lo_inject, 0, 0);
     enc->setBuffer(b.lo_inject, 0, 1);
     enc->setBytes(&scale_args, sizeof(scale_args), 2);
-    dispatch_elementwise(enc, kLowRank + kStreams);
+    dispatch_elementwise(enc, kLowRank + w.n_inject);
 
     // hc_gate: silu(lo), then back up to 8192.
     enc->setComputePipelineState(p.silu);
@@ -381,7 +475,8 @@ void encode_hc_mix(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const Hc
     dispatch_elementwise(enc, kEmbd);
 }
 
-// The weights of one DeltaNet layer, looked up as blk.N.*. They point into the File.
+// The weights every layer has (both blends and the MoE FFN), looked up as blk.N.*. They point into
+// the File.
 struct LayerWeights {
     // The two blends. The attention blend's matrices are Q8_0, the FFN blend's are BF16.
     const Tensor *attn_gamma;
@@ -390,15 +485,6 @@ struct LayerWeights {
     const Tensor *ffn_gamma;
     const Tensor *ffn_down_inject;
     const Tensor *ffn_up;
-    // The DeltaNet. qkvz holds the q, k and v rows, then the z rows. beta_alpha holds one beta row
-    // per v head, then one alpha row per v head.
-    const Tensor *qkvz;
-    const Tensor *beta_alpha;
-    const Tensor *dt;
-    const Tensor *a;
-    const Tensor *conv;
-    const Tensor *ssm_norm;
-    const Tensor *ssm_out;
     // The shared expert, a SwiGLU FFN of width 512 with its own 1-row gate.
     const Tensor *shexp_gate;
     const Tensor *shexp_up;
@@ -411,12 +497,46 @@ struct LayerWeights {
     const Tensor *exp_down;
 };
 
+// The weights of a DeltaNet layer's block.
+struct DeltaNetWeights {
+    // qkvz holds the q, k and v rows, then the z rows. beta_alpha holds one beta row
+    // per v head, then one alpha row per v head.
+    const Tensor *qkvz;
+    const Tensor *beta_alpha;
+    const Tensor *dt;
+    const Tensor *a;
+    const Tensor *conv;
+    const Tensor *ssm_norm;
+    const Tensor *ssm_out;
+};
+
+// The weights of a QSA layer's block. Each head of attn_q's output is 256 query numbers, then 256
+// gate numbers.
+struct QsaWeights {
+    const Tensor *q;
+    const Tensor *k;
+    const Tensor *v;
+    const Tensor *q_norm;
+    const Tensor *k_norm;
+    const Tensor *out;
+    const Tensor *idx_q;
+    const Tensor *idx_k;
+    const Tensor *idx_q_norm;
+    const Tensor *idx_k_norm;
+};
+
+// Layer n's tensor blk.N.<name>. Throws if it is missing or has the wrong type or shape.
+const Tensor *layer_tensor(const File &f, int n, const char *name, qwen4::gguf::Type type,
+                           std::uint64_t in, std::uint64_t out, std::uint64_t mats = 1) {
+    return &need(f, "blk." + std::to_string(n) + "." + name, type, in, out, mats);
+}
+
 // Looks up layer n's weights. Throws if one is missing or has the wrong type or shape.
 LayerWeights layer_weights(const File &f, int n) {
     using qwen4::gguf::Type;
     const auto get = [&](const char *name, Type type, std::uint64_t in, std::uint64_t out,
                          std::uint64_t mats = 1) {
-        return &need(f, "blk." + std::to_string(n) + "." + name, type, in, out, mats);
+        return layer_tensor(f, n, name, type, in, out, mats);
     };
     return LayerWeights{
         .attn_gamma = get("hc_attn_norm.weight", Type::F32, kHc, 1),
@@ -425,13 +545,6 @@ LayerWeights layer_weights(const File &f, int n) {
         .ffn_gamma = get("hc_ffn_norm.weight", Type::F32, kHc, 1),
         .ffn_down_inject = get("hc_ffn_down_inject.weight", Type::BF16, kHc, kLowRank + kStreams),
         .ffn_up = get("hc_ffn_up.weight", Type::BF16, kLowRank, kHc),
-        .qkvz = get("attn_qkv_gate.weight", Type::Q8_0, kEmbd, kQkvz),
-        .beta_alpha = get("ssm_beta_alpha.weight", Type::BF16, kEmbd, kBetaAlpha),
-        .dt = get("ssm_dt.bias", Type::F32, kVHeads, 1),
-        .a = get("ssm_a", Type::F32, kVHeads, 1),
-        .conv = get("ssm_conv1d.weight", Type::F32, kConvTaps, kQkv),
-        .ssm_norm = get("ssm_norm.weight", Type::F32, kHeadDim, 1),
-        .ssm_out = get("ssm_out.weight", Type::Q8_0, kInner, kEmbd),
         .shexp_gate = get("ffn_gate_shexp.weight", Type::Q8_0, kEmbd, kShexpFf),
         .shexp_up = get("ffn_up_shexp.weight", Type::Q8_0, kEmbd, kShexpFf),
         .shexp_down = get("ffn_down_shexp.weight", Type::Q8_0, kShexpFf, kEmbd),
@@ -440,6 +553,41 @@ LayerWeights layer_weights(const File &f, int n) {
         .exp_gate = get("ffn_gate_exps.weight", Type::Q4_K, kEmbd, kExpertFf, kExperts),
         .exp_up = get("ffn_up_exps.weight", Type::Q4_K, kEmbd, kExpertFf, kExperts),
         .exp_down = get("ffn_down_exps.weight", Type::Q4_K, kExpertFf, kEmbd, kExperts),
+    };
+}
+
+DeltaNetWeights deltanet_weights(const File &f, int n) {
+    using qwen4::gguf::Type;
+    const auto get = [&](const char *name, Type type, std::uint64_t in, std::uint64_t out) {
+        return layer_tensor(f, n, name, type, in, out);
+    };
+    return DeltaNetWeights{
+        .qkvz = get("attn_qkv_gate.weight", Type::Q8_0, kEmbd, kQkvz),
+        .beta_alpha = get("ssm_beta_alpha.weight", Type::BF16, kEmbd, kBetaAlpha),
+        .dt = get("ssm_dt.bias", Type::F32, kVHeads, 1),
+        .a = get("ssm_a", Type::F32, kVHeads, 1),
+        .conv = get("ssm_conv1d.weight", Type::F32, kConvTaps, kQkv),
+        .ssm_norm = get("ssm_norm.weight", Type::F32, kHeadDim, 1),
+        .ssm_out = get("ssm_out.weight", Type::Q8_0, kInner, kEmbd),
+    };
+}
+
+QsaWeights qsa_weights(const File &f, int n) {
+    using qwen4::gguf::Type;
+    const auto get = [&](const char *name, Type type, std::uint64_t in, std::uint64_t out) {
+        return layer_tensor(f, n, name, type, in, out);
+    };
+    return QsaWeights{
+        .q = get("attn_q.weight", Type::Q8_0, kEmbd, kQFull),
+        .k = get("attn_k.weight", Type::Q8_0, kEmbd, kKv),
+        .v = get("attn_v.weight", Type::Q8_0, kEmbd, kKv),
+        .q_norm = get("attn_q_norm.weight", Type::F32, kAttnDim, 1),
+        .k_norm = get("attn_k_norm.weight", Type::F32, kAttnDim, 1),
+        .out = get("attn_output.weight", Type::Q8_0, kAttnOut, kEmbd),
+        .idx_q = get("indexer.q_proj.weight", Type::BF16, kEmbd, kIdxQuery),
+        .idx_k = get("indexer.k_proj.weight", Type::BF16, kEmbd, kIdxDim),
+        .idx_q_norm = get("indexer.q_norm.weight", Type::F32, kIdxDim, 1),
+        .idx_k_norm = get("indexer.k_norm.weight", Type::F32, kIdxDim, 1),
     };
 }
 
@@ -457,31 +605,15 @@ HcMixBuffers mix_buffers(const NewFloats &floats) {
     };
 }
 
-// Everything one DeltaNet layer writes, its two states included.
-// note(johnkimec): a set per layer, about 0.7 MB plus 2.2 MB of state. all layers run in one
+// What every layer writes outside its block.
+// note(johnkimec): a set per layer, about 0.6 MB. all layers run in one
 // command buffer and are dumped after it, so a buffer shared by two layers would dump the later
 // layer's values under the earlier one's name.
 struct LayerBuffers {
     HcMixBuffers attn_mix;
     HcMixBuffers ffn_mix;
-    MTL::Buffer *qkvz;
-    MTL::Buffer *ba; // beta, then alpha
-    MTL::Buffer *beta;
-    MTL::Buffer *a_softplus;
-    MTL::Buffer *gdn_gate;
-    // The two states kept between tokens.
-    // note(johnkimec): shared storage starts zeroed, as llama.cpp's states do at the start of a
-    // sequence.
-    MTL::Buffer *conv_state;
-    MTL::Buffer *gdn_state;
-    MTL::Buffer *conv_raw;
-    MTL::Buffer *conv_out;
-    MTL::Buffer *qk_norm;
-    MTL::Buffer *attn_out;
-    MTL::Buffer *attn_norm;
-    MTL::Buffer *final_out;
-    MTL::Buffer *block_out;
-    MTL::Buffer *combined; // the streams after the attention block, hc_combine
+    MTL::Buffer *block_out; // linear_attn_out or attn_output, 2048
+    MTL::Buffer *combined;  // the streams after the attention block, hc_combine
     MTL::Buffer *sh_gate;
     MTL::Buffer *sh_up;
     MTL::Buffer *sh_swiglu;
@@ -505,10 +637,62 @@ struct LayerBuffers {
     MTL::Buffer *out;
 };
 
-LayerBuffers layer_buffers(const NewFloats &floats) {
-    return LayerBuffers{
-        .attn_mix = mix_buffers(floats),
-        .ffn_mix = mix_buffers(floats),
+// What a DeltaNet block writes, its two states included (2.2 MB).
+struct DeltaNetBuffers {
+    MTL::Buffer *qkvz;
+    MTL::Buffer *ba; // beta, then alpha
+    MTL::Buffer *beta;
+    MTL::Buffer *a_softplus;
+    MTL::Buffer *gdn_gate;
+    // The two states kept between tokens.
+    // note(johnkimec): shared storage starts zeroed, as llama.cpp's states do at the start of a
+    // sequence.
+    MTL::Buffer *conv_state;
+    MTL::Buffer *gdn_state;
+    MTL::Buffer *conv_raw;
+    MTL::Buffer *conv_out;
+    MTL::Buffer *qk_norm;
+    MTL::Buffer *attn_out;
+    MTL::Buffer *attn_norm;
+    MTL::Buffer *final_out;
+};
+
+// What a QSA block writes, its two caches included.
+struct QsaBuffers {
+    MTL::Buffer *q_full;   // Qcur_full, 16 x (256 query + 256 gate)
+    MTL::Buffer *q;        // Qcur_reshaped
+    MTL::Buffer *gate;     // gate_reshaped
+    MTL::Buffer *q_norm;   // norm.1
+    MTL::Buffer *q_normed; // Qcur_normed
+    MTL::Buffer *q_rope;   // Qcur
+    MTL::Buffer *k;        // Kcur
+    MTL::Buffer *k_norm;   // norm.2
+    MTL::Buffer *k_normed; // Kcur_normed
+    MTL::Buffer *k_rope;   // Kcur.1
+    MTL::Buffer *v;        // Vcur
+    // The caches, f16, one row per token. An indexer row is the raw key, then a pooled key.
+    MTL::Buffer *k_cache;
+    MTL::Buffer *v_cache;
+    MTL::Buffer *idx_cache;
+    MTL::Buffer *idx_raw;    // indexer_k_raw
+    MTL::Buffer *idx_mean;   // the mean of a block's raw keys
+    MTL::Buffer *idx_norm;   // norm.3
+    MTL::Buffer *idx_normed; // times indexer.k_norm
+    MTL::Buffer *idx_new;    // indexer_pool_k_new
+    MTL::Buffer *idx_k;      // indexer_k, 64 x 128
+    MTL::Buffer *idx_q_raw;
+    MTL::Buffer *idx_q_norm; // norm.4
+    MTL::Buffer *idx_q_normed;
+    MTL::Buffer *idx_q;    // indexer_q
+    MTL::Buffer *score;    // indexer_score
+    MTL::Buffer *mask;     // indexer_sel and kq_mask_qsa
+    MTL::Buffer *pregate;  // attn_pregate
+    MTL::Buffer *gate_sig; // gate_sigmoid
+    MTL::Buffer *gated;    // attn_gated
+};
+
+DeltaNetBuffers deltanet_buffers(const NewFloats &floats) {
+    return DeltaNetBuffers{
         .qkvz = floats(kQkvz),
         .ba = floats(kBetaAlpha),
         .beta = floats(kVHeads),
@@ -522,6 +706,47 @@ LayerBuffers layer_buffers(const NewFloats &floats) {
         .attn_out = floats(kInner),
         .attn_norm = floats(kInner),
         .final_out = floats(kInner),
+    };
+}
+
+QsaBuffers qsa_buffers(const NewFloats &floats) {
+    return QsaBuffers{
+        .q_full = floats(kQFull),
+        .q = floats(kAttnOut),
+        .gate = floats(kAttnOut),
+        .q_norm = floats(kAttnOut),
+        .q_normed = floats(kAttnOut),
+        .q_rope = floats(kAttnOut),
+        .k = floats(kKv),
+        .k_norm = floats(kKv),
+        .k_normed = floats(kKv),
+        .k_rope = floats(kKv),
+        .v = floats(kKv),
+        .k_cache = floats(kCells * kKv / 2), // two f16 per float
+        .v_cache = floats(kCells * kKv / 2),
+        .idx_cache = floats(kCells * kIdxDim),
+        .idx_raw = floats(kIdxDim),
+        .idx_mean = floats(kIdxDim),
+        .idx_norm = floats(kIdxDim),
+        .idx_normed = floats(kIdxDim),
+        .idx_new = floats(kIdxDim),
+        .idx_k = floats(kIdxRows * kIdxDim),
+        .idx_q_raw = floats(kIdxQuery),
+        .idx_q_norm = floats(kIdxQuery),
+        .idx_q_normed = floats(kIdxQuery),
+        .idx_q = floats(kIdxQuery),
+        .score = floats(kIdxRows),
+        .mask = floats(kCells),
+        .pregate = floats(kAttnOut),
+        .gate_sig = floats(kAttnOut),
+        .gated = floats(kAttnOut),
+    };
+}
+
+LayerBuffers layer_buffers(const NewFloats &floats) {
+    return LayerBuffers{
+        .attn_mix = mix_buffers(floats),
+        .ffn_mix = mix_buffers(floats),
         .block_out = floats(kEmbd),
         .combined = floats(kHc),
         .sh_gate = floats(kShexpFf),
@@ -550,18 +775,41 @@ struct DeltaNetLayer {
     int n;
     LayerWeights w;
     LayerBuffers b;
+    DeltaNetWeights dw;
+    DeltaNetBuffers db;
     // The two states before the current token, for the dump.
     std::vector<float> conv_state_at;
     std::vector<float> state_predelta;
 };
 
-DeltaNetLayer make_layer(const File &f, int n, const NewFloats &floats) {
+DeltaNetLayer make_deltanet_layer(const File &f, int n, const NewFloats &floats) {
     return DeltaNetLayer{
         .n = n,
         .w = layer_weights(f, n),
         .b = layer_buffers(floats),
+        .dw = deltanet_weights(f, n),
+        .db = deltanet_buffers(floats),
         .conv_state_at = std::vector<float>(std::size_t{kQkv} * kConvState),
         .state_predelta = std::vector<float>(kState),
+    };
+}
+
+// One QSA layer.
+struct QsaLayer {
+    int n;
+    LayerWeights w;
+    LayerBuffers b;
+    QsaWeights qw;
+    QsaBuffers qb;
+};
+
+QsaLayer make_qsa_layer(const File &f, int n, const NewFloats &floats) {
+    return QsaLayer{
+        .n = n,
+        .w = layer_weights(f, n),
+        .b = layer_buffers(floats),
+        .qw = qsa_weights(f, n),
+        .qb = qsa_buffers(floats),
     };
 }
 
@@ -569,9 +817,9 @@ DeltaNetLayer make_layer(const File &f, int n, const NewFloats &floats) {
 // note(johnkimec): the kernels move both states on in place, and llama.cpp dumps them as they were
 // before the token.
 void copy_states(DeltaNetLayer &layer) {
-    std::memcpy(layer.conv_state_at.data(), layer.b.conv_state->contents(),
+    std::memcpy(layer.conv_state_at.data(), layer.db.conv_state->contents(),
                 layer.conv_state_at.size() * sizeof(float));
-    std::memcpy(layer.state_predelta.data(), layer.b.gdn_state->contents(),
+    std::memcpy(layer.state_predelta.data(), layer.db.gdn_state->contents(),
                 layer.state_predelta.size() * sizeof(float));
 }
 
@@ -592,17 +840,22 @@ void encode_experts(MTL::ComputeCommandEncoder *enc, const Pipelines &p, MTL::Bu
         MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
 }
 
-// One DeltaNet layer: the attention blend, the DeltaNet block and its hc_combine, the FFN blend,
-// the MoE FFN and its hc_combine. in is the 4 streams (8192 floats), only read. The result goes to
-// layer.b.out. The comments name the tensors for layer N, with .1 and .2 for repeats in the layer.
-void encode_layer(MTL::ComputeCommandEncoder *enc, const Pipelines &p, MTL::Buffer *weights,
-                  const DeltaNetLayer &layer, MTL::Buffer *in, float eps) {
-    const LayerWeights &w = layer.w;
-    const LayerBuffers &b = layer.b;
+// The start of every layer: the attention blend, norm-N to hc_mixed-N. in is the 4 streams (8192
+// floats). The block reads b.attn_mix.mixed and writes b.block_out. The comments name the tensors
+// for layer N, with .1 and .2 for repeats in the layer.
+void encode_attn_blend(MTL::ComputeCommandEncoder *enc, const Pipelines &p, MTL::Buffer *weights,
+                       const LayerWeights &w, const LayerBuffers &b, MTL::Buffer *in, float eps) {
     const HcMixWeights attn_mix_w{weights, w.attn_gamma->offset, w.attn_down_inject->offset,
                                   w.attn_up->offset, p.matvec};
-    const HcMixWeights ffn_mix_w{weights, w.ffn_gamma->offset, w.ffn_down_inject->offset,
-                                 w.ffn_up->offset, p.bf16_matvec};
+    encode_hc_mix(enc, p, attn_mix_w, in, b.attn_mix, eps);
+}
+
+// The DeltaNet block (build_layer_attn_linear), from layer.attn_mix.mixed to layer.block_out.
+void encode_deltanet(MTL::ComputeCommandEncoder *enc, const Pipelines &p, MTL::Buffer *weights,
+                     const DeltaNetWeights &w, const DeltaNetBuffers &b, const LayerBuffers &layer,
+                     float eps) {
+    MTL::Buffer *x = layer.attn_mix.mixed;
+    MTL::Buffer *y = layer.block_out;
     const GateArgs gate_args{kVHeads};
     const ConvArgs conv_args{kQkv};
     // note(johnkimec): llama.cpp's L2 norm is rms_norm with eps / 128 then times 1 / sqrt(128)
@@ -613,21 +866,11 @@ void encode_layer(MTL::ComputeCommandEncoder *enc, const Pipelines &p, MTL::Buff
                                        1.0F / std::sqrt(static_cast<float>(kHeadDim))};
     const NormArgs head_norm_args{kHeadDim, eps};
     const OutGateArgs out_gate_args{kInner, kHeadDim};
-    const HcArgs post_args{kEmbd, kStreams};
-    const EltArgs swiglu_args{kShexpFf, 0.0F};
-    const EltArgs shexp_gate_args{kEmbd, 0.0F};
-    const RouterArgs router_args{kExperts, kExpertsUsed, kMinWeightSum};
-    const EltArgs exp_swiglu_args{kExpertsUsed * kExpertFf, 0.0F};
-    const CombineArgs combine_args{kEmbd, kExpertsUsed};
-
-    // The attention blend: norm-N, hc_norm-N, hc_inject-N, hc_gate-N, hc_mixed-N.
-    encode_hc_mix(enc, p, attn_mix_w, in, b.attn_mix, eps);
 
     // DeltaNet projections. q, k, v and z from one Q8_0 matvec, beta and alpha from one BF16
     // matvec, both reading hc_mixed-N.
-    encode_matvec(enc, p.matvec, weights, w.qkvz->offset, b.attn_mix.mixed, b.qkvz, kEmbd, kQkvz);
-    encode_matvec(enc, p.bf16_matvec, weights, w.beta_alpha->offset, b.attn_mix.mixed, b.ba, kEmbd,
-                  kBetaAlpha);
+    encode_matvec(enc, p.matvec, weights, w.qkvz->offset, x, b.qkvz, kEmbd, kQkvz);
+    encode_matvec(enc, p.bf16_matvec, weights, w.beta_alpha->offset, x, b.ba, kEmbd, kBetaAlpha);
 
     // beta_sigmoid-N, a_softplus-N and gate-N, one thread per v head.
     enc->setComputePipelineState(p.gdn_gates);
@@ -694,8 +937,188 @@ void encode_layer(MTL::ComputeCommandEncoder *enc, const Pipelines &p, MTL::Buff
     dispatch_elementwise(enc, kInner);
 
     // linear_attn_out-N: back to the hidden size.
-    encode_matvec(enc, p.matvec, weights, w.ssm_out->offset, b.final_out, b.block_out, kInner,
-                  kEmbd);
+    encode_matvec(enc, p.matvec, weights, w.ssm_out->offset, b.final_out, y, kInner, kEmbd);
+}
+
+// RMS norm of each head of dim numbers (to norm), then times the same w for every head (to y).
+void encode_head_norm(MTL::ComputeCommandEncoder *enc, const Pipelines &p, MTL::Buffer *weights,
+                      const Tensor &w, MTL::Buffer *x, MTL::Buffer *norm, MTL::Buffer *y,
+                      std::uint32_t n_heads, std::uint32_t dim, float eps) {
+    const NormArgs norm_args{dim, eps};
+    enc->setComputePipelineState(p.rms_norm);
+    enc->setBuffer(x, 0, 0);
+    enc->setBuffer(norm, 0, 1);
+    enc->setBytes(&norm_args, sizeof(norm_args), 2);
+    enc->dispatchThreadgroups(MTL::Size(n_heads, 1, 1), MTL::Size(dim, 1, 1));
+    const MulHeadArgs mul_args{n_heads * dim, dim};
+    enc->setComputePipelineState(p.mul_head);
+    enc->setBuffer(norm, 0, 0);
+    enc->setBuffer(weights, w.offset, 1);
+    enc->setBuffer(y, 0, 2);
+    enc->setBytes(&mul_args, sizeof(mul_args), 3);
+    dispatch_elementwise(enc, n_heads * dim);
+}
+
+// y = x turned to position pos, the first 64 numbers of each head of dim.
+void encode_rope(MTL::ComputeCommandEncoder *enc, const Pipelines &p, MTL::Buffer *x,
+                 MTL::Buffer *y, std::uint32_t n_heads, std::uint32_t dim, float freq_base,
+                 std::uint32_t pos) {
+    const RopeArgs args{n_heads * dim, dim, kRopeDims, freq_base, static_cast<float>(pos)};
+    enc->setComputePipelineState(p.rope);
+    enc->setBuffer(x, 0, 0);
+    enc->setBuffer(y, 0, 1);
+    enc->setBytes(&args, sizeof(args), 2);
+    dispatch_elementwise(enc, args.n);
+}
+
+// Writes n floats of x, then n_zero zeros, into an f16 cache, starting at its number first.
+void encode_store(MTL::ComputeCommandEncoder *enc, const Pipelines &p, MTL::Buffer *x,
+                  MTL::Buffer *cache, std::uint32_t first, std::uint32_t n,
+                  std::uint32_t n_zero = 0) {
+    const StoreArgs args{n, n_zero};
+    enc->setComputePipelineState(p.store_f16);
+    enc->setBuffer(x, 0, 0);
+    enc->setBuffer(cache, std::size_t{first} * sizeof(std::uint16_t), 1);
+    enc->setBytes(&args, sizeof(args), 2);
+    dispatch_elementwise(enc, n + n_zero);
+}
+
+// What a QSA block needs to know besides its buffers.
+struct QsaStep {
+    float eps;         // of the RMS norms
+    float freq_base;   // of RoPE
+    std::uint32_t pos; // the token's position, also its cache row
+};
+
+// The indexer (build_qsa_sel): which cache rows the attention reads, as b.mask. x is hc_mixed-N.
+void encode_indexer(MTL::ComputeCommandEncoder *enc, const Pipelines &p, MTL::Buffer *weights,
+                    const QsaWeights &w, const QsaBuffers &b, MTL::Buffer *x, const QsaStep &t) {
+    const auto [eps, freq_base, pos] = t;
+    const std::uint32_t n_blocks = (pos + 1) / kIdxBlock;
+    const bool full = (pos + 1) % kIdxBlock == 0; // this token fills a block
+    // note(johnkimec): when no block is full llama.cpp still pools one (set_input_kpool), row 0
+    // four times at position 0, and stores it with row 0, whose pooled slot no block uses. it only
+    // shows in the dumps.
+    const std::uint32_t first = full ? pos + 1 - kIdxBlock : 0;
+    const std::uint32_t slot = full ? pos : 0;
+    const IndexerArgs args{
+        .dim = kIdxDim,
+        .n_heads = kIdxHeads,
+        .block = kIdxBlock,
+        .n_blocks = n_blocks,
+        .cell = pos,
+        .pool_first = first,
+        .pool_step = full ? 1U : 0U,
+        .scale = 1.0F / std::sqrt(static_cast<float>(kIdxDim)),
+    };
+
+    // indexer_k_raw-N, stored with an empty pooled slot after it.
+    encode_matvec(enc, p.bf16_matvec, weights, w.idx_k->offset, x, b.idx_raw, kEmbd, kIdxDim);
+    encode_store(enc, p, b.idx_raw, b.idx_cache, pos * 2 * kIdxDim, kIdxDim, kIdxDim);
+
+    // indexer_pool_k_new-N: the mean of the block's raw keys, normed (norm-N.3) and turned to the
+    // position of its first token. Stored with its last token.
+    enc->setComputePipelineState(p.indexer_pool);
+    enc->setBuffer(b.idx_cache, 0, 0);
+    enc->setBuffer(b.idx_mean, 0, 1);
+    enc->setBytes(&args, sizeof(args), 2);
+    dispatch_elementwise(enc, kIdxDim);
+    encode_head_norm(enc, p, weights, *w.idx_k_norm, b.idx_mean, b.idx_norm, b.idx_normed, 1,
+                     kIdxDim, eps);
+    encode_rope(enc, p, b.idx_normed, b.idx_new, 1, kIdxDim, freq_base, first);
+    encode_store(enc, p, b.idx_new, b.idx_cache, ((2 * slot) + 1) * kIdxDim, kIdxDim);
+
+    // indexer_k-N: the pooled keys, one row per block.
+    enc->setComputePipelineState(p.indexer_gather);
+    enc->setBuffer(b.idx_cache, 0, 0);
+    enc->setBuffer(b.idx_k, 0, 1);
+    enc->setBytes(&args, sizeof(args), 2);
+    dispatch_elementwise(enc, kIdxRows * kIdxDim);
+
+    // indexer_q-N, 4 heads of 128, with norm-N.4 on the way.
+    encode_matvec(enc, p.bf16_matvec, weights, w.idx_q->offset, x, b.idx_q_raw, kEmbd, kIdxQuery);
+    encode_head_norm(enc, p, weights, *w.idx_q_norm, b.idx_q_raw, b.idx_q_norm, b.idx_q_normed,
+                     kIdxHeads, kIdxDim, eps);
+    encode_rope(enc, p, b.idx_q_normed, b.idx_q, kIdxHeads, kIdxDim, freq_base, pos);
+
+    // indexer_score-N, then indexer_sel-N, which kq_mask_qsa-N repeats.
+    enc->setComputePipelineState(p.indexer_score);
+    enc->setBuffer(b.idx_q, 0, 0);
+    enc->setBuffer(b.idx_k, 0, 1);
+    enc->setBuffer(b.score, 0, 2);
+    enc->setBytes(&args, sizeof(args), 3);
+    enc->dispatchThreadgroups(MTL::Size(kIdxRows, 1, 1), MTL::Size(kSimdWidth, 1, 1));
+    enc->setComputePipelineState(p.indexer_mask);
+    enc->setBuffer(b.score, 0, 0);
+    enc->setBuffer(b.mask, 0, 1);
+    enc->setBytes(&args, sizeof(args), 2);
+    dispatch_elementwise(enc, kCells);
+}
+
+// The QSA block (build_layer_attn), from layer.attn_mix.mixed to layer.block_out.
+void encode_qsa(MTL::ComputeCommandEncoder *enc, const Pipelines &p, MTL::Buffer *weights,
+                const QsaWeights &w, const QsaBuffers &b, const LayerBuffers &layer,
+                const QsaStep &t) {
+    const auto [eps, freq_base, pos] = t;
+    MTL::Buffer *x = layer.attn_mix.mixed;
+    MTL::Buffer *y = layer.block_out;
+    encode_indexer(enc, p, weights, w, b, x, t);
+
+    // Qcur_full-N, split into Qcur_reshaped-N and gate_reshaped-N, then Kcur-N and Vcur-N.
+    encode_matvec(enc, p.matvec, weights, w.q->offset, x, b.q_full, kEmbd, kQFull);
+    encode_matvec(enc, p.matvec, weights, w.k->offset, x, b.k, kEmbd, kKv);
+    encode_matvec(enc, p.matvec, weights, w.v->offset, x, b.v, kEmbd, kKv);
+    const SplitArgs split_args{kQHeads, kAttnDim};
+    enc->setComputePipelineState(p.split_q_gate);
+    enc->setBuffer(b.q_full, 0, 0);
+    enc->setBuffer(b.q, 0, 1);
+    enc->setBuffer(b.gate, 0, 2);
+    enc->setBytes(&split_args, sizeof(split_args), 3);
+    dispatch_elementwise(enc, kAttnOut);
+
+    // Qcur_normed-N and Kcur_normed-N (norm-N.1 and .2 on the way), then Qcur-N and Kcur-N.1.
+    encode_head_norm(enc, p, weights, *w.q_norm, b.q, b.q_norm, b.q_normed, kQHeads, kAttnDim, eps);
+    encode_head_norm(enc, p, weights, *w.k_norm, b.k, b.k_norm, b.k_normed, kKvHeads, kAttnDim,
+                     eps);
+    encode_rope(enc, p, b.q_normed, b.q_rope, kQHeads, kAttnDim, freq_base, pos);
+    encode_rope(enc, p, b.k_normed, b.k_rope, kKvHeads, kAttnDim, freq_base, pos);
+
+    // This token's row of the K/V cache, then attn_pregate-N over the rows the mask keeps.
+    encode_store(enc, p, b.k_rope, b.k_cache, pos * kKv, kKv);
+    encode_store(enc, p, b.v, b.v_cache, pos * kKv, kKv);
+    const AttnArgs attn_args{kQHeads, kKvHeads, kAttnDim, kCells,
+                             1.0F / std::sqrt(static_cast<float>(kAttnDim))};
+    enc->setComputePipelineState(p.qsa_attn);
+    enc->setBuffer(b.q_rope, 0, 0);
+    enc->setBuffer(b.k_cache, 0, 1);
+    enc->setBuffer(b.v_cache, 0, 2);
+    enc->setBuffer(b.mask, 0, 3);
+    enc->setBuffer(b.pregate, 0, 4);
+    enc->setBytes(&attn_args, sizeof(attn_args), 5);
+    enc->dispatchThreadgroups(MTL::Size(kQHeads, 1, 1), MTL::Size(kSimdWidth, 1, 1));
+
+    // gate_sigmoid-N and attn_gated-N, then attn_output-N, back to the hidden size.
+    enc->setComputePipelineState(p.attn_gate);
+    enc->setBuffer(b.pregate, 0, 0);
+    enc->setBuffer(b.gate, 0, 1);
+    enc->setBuffer(b.gate_sig, 0, 2);
+    enc->setBuffer(b.gated, 0, 3);
+    dispatch_elementwise(enc, kAttnOut);
+    encode_matvec(enc, p.matvec, weights, w.out->offset, b.gated, y, kAttnOut, kEmbd);
+}
+
+// The rest of every layer: the block's hc_combine, the FFN blend, the MoE FFN and its hc_combine.
+// in is the layer's input streams. The result goes to b.out.
+void encode_layer_end(MTL::ComputeCommandEncoder *enc, const Pipelines &p, MTL::Buffer *weights,
+                      const LayerWeights &w, const LayerBuffers &b, MTL::Buffer *in, float eps) {
+    const HcMixWeights ffn_mix_w{weights, w.ffn_gamma->offset, w.ffn_down_inject->offset,
+                                 w.ffn_up->offset, p.bf16_matvec};
+    const HcArgs post_args{kEmbd, kStreams};
+    const EltArgs swiglu_args{kShexpFf, 0.0F};
+    const EltArgs shexp_gate_args{kEmbd, 0.0F};
+    const RouterArgs router_args{kExperts, kExpertsUsed, kMinWeightSum};
+    const EltArgs exp_swiglu_args{kExpertsUsed * kExpertFf, 0.0F};
+    const CombineArgs combine_args{kEmbd, kExpertsUsed};
 
     // hc_combine-N: the block output added into each stream, weighted by hc_inject-N.
     enc->setComputePipelineState(p.hc_post);
@@ -706,8 +1129,8 @@ void encode_layer(MTL::ComputeCommandEncoder *enc, const Pipelines &p, MTL::Buff
     enc->setBytes(&post_args, sizeof(post_args), 4);
     dispatch_elementwise(enc, kHc);
 
-    // The FFN blend on hc_combine-N: norm-N.2, hc_norm-N.1, hc_inject-N.1, hc_gate-N.1,
-    // hc_mixed-N.1.
+    // The FFN blend on hc_combine-N: norm-N.2 (norm-N.5 in a QSA layer), hc_norm-N.1,
+    // hc_inject-N.1, hc_gate-N.1, hc_mixed-N.1.
     encode_hc_mix(enc, p, ffn_mix_w, b.combined, b.ffn_mix, eps);
 
     // Shared expert on hc_mixed-N.1: ffn_gate-N and ffn_up-N (2048 -> 512), ffn_swiglu-N,
@@ -781,6 +1204,24 @@ void encode_layer(MTL::ComputeCommandEncoder *enc, const Pipelines &p, MTL::Buff
     dispatch_elementwise(enc, kHc);
 }
 
+// One DeltaNet layer, from its input streams (in, only read) to layer.b.out.
+void encode_layer(MTL::ComputeCommandEncoder *enc, const Pipelines &p, MTL::Buffer *weights,
+                  const DeltaNetLayer &layer, MTL::Buffer *in, float eps) {
+    const LayerBuffers &b = layer.b;
+    encode_attn_blend(enc, p, weights, layer.w, b, in, eps);
+    encode_deltanet(enc, p, weights, layer.dw, layer.db, b, eps);
+    encode_layer_end(enc, p, weights, layer.w, b, in, eps);
+}
+
+// One QSA layer, the same way.
+void encode_layer(MTL::ComputeCommandEncoder *enc, const Pipelines &p, MTL::Buffer *weights,
+                  const QsaLayer &layer, MTL::Buffer *in, const QsaStep &t) {
+    const LayerBuffers &b = layer.b;
+    encode_attn_blend(enc, p, weights, layer.w, b, in, t.eps);
+    encode_qsa(enc, p, weights, layer.qw, layer.qb, b, t);
+    encode_layer_end(enc, p, weights, layer.w, b, in, t.eps);
+}
+
 const float *data(MTL::Buffer *b) { return static_cast<const float *>(b->contents()); }
 
 // Writes the 5 tensors of one build_hc_mix of layer n, in llama.cpp's order. A second call writes
@@ -793,69 +1234,112 @@ void dump_hc_mix(qwen4::Dump &dump, int n, const HcMixBuffers &b) {
     dump.write(qwen4::layer_name("hc_mixed", n), data(b.mixed), {kEmbd});
 }
 
-// Writes the layer's 55 tensors under llama.cpp's names, repeats in its compute order.
+// Writes the tensors after a layer's block, hc_combine to l_last (27 of them).
+void dump_layer_end(qwen4::Dump &dump, int n, const LayerBuffers &b) {
+    dump.write(qwen4::layer_name("hc_combine", n), data(b.combined), {kStreams, kEmbd});
+    dump_hc_mix(dump, n, b.ffn_mix);
+    dump.write(qwen4::layer_name("ffn_moe_logits", n), data(b.router_logits), {kExperts});
+    dump.write(qwen4::layer_name("ffn_moe_probs", n), data(b.router_probs), {kExperts});
+    dump.write(qwen4::layer_name("ffn_moe_weights", n), data(b.expert_w), {kExpertsUsed, 1});
+    dump.write(qwen4::layer_name("ffn_moe_weights_sum", n), data(b.expert_w) + kExpertsUsed, {1});
+    dump.write(qwen4::layer_name("ffn_moe_weights_sum_clamped", n),
+               data(b.expert_w) + kExpertsUsed + 1, {1});
+    dump.write(qwen4::layer_name("ffn_moe_weights_norm", n), data(b.expert_w) + kExpertsUsed + 2,
+               {kExpertsUsed});
+    dump.write(qwen4::layer_name("ffn_moe_gate", n), data(b.exp_gate), {kExpertsUsed, kExpertFf});
+    dump.write(qwen4::layer_name("ffn_moe_up", n), data(b.exp_up), {kExpertsUsed, kExpertFf});
+    dump.write(qwen4::layer_name("ffn_moe_swiglu", n), data(b.exp_swiglu),
+               {kExpertsUsed, kExpertFf});
+    dump.write(qwen4::layer_name("ffn_moe_down", n), data(b.exp_down), {kExpertsUsed, kEmbd});
+    dump.write(qwen4::layer_name("ffn_moe_weighted", n), data(b.exp_weighted),
+               {kExpertsUsed, kEmbd});
+    dump.write(qwen4::layer_name("ffn_moe_out", n), data(b.moe_out), {kEmbd});
+    dump.write(qwen4::layer_name("ffn_gate", n), data(b.sh_gate), {kShexpFf});
+    dump.write(qwen4::layer_name("ffn_up", n), data(b.sh_up), {kShexpFf});
+    dump.write(qwen4::layer_name("ffn_swiglu", n), data(b.sh_swiglu), {kShexpFf});
+    dump.write(qwen4::layer_name("ffn_shexp", n), data(b.sh_out), {kEmbd});
+    dump.write(qwen4::layer_name("shared_expert_gate", n), data(b.sh_inp), {1});
+    dump.write(qwen4::layer_name("shared_expert_gate_sigmoid", n), data(b.sh_inp) + 1, {1});
+    dump.write(qwen4::layer_name("ffn_shexp_gated", n), data(b.sh_gated), {kEmbd});
+    dump.write(qwen4::layer_name("ffn_out", n), data(b.ffn_out), {kEmbd});
+    dump.write(qwen4::layer_name("l_last", n), data(b.out), {kStreams, kEmbd});
+}
+
+// Writes a DeltaNet layer's 55 tensors under llama.cpp's names, repeats in its compute order.
 // note(johnkimec): Dump counts repeats per name within a step. layer 1's PLE has its own
 // conv_state_at, so dump PLE first and the window here becomes conv_state_at-1.1.
 void dump_layer(qwen4::Dump &dump, const DeltaNetLayer &layer) {
     const int n = layer.n;
     dump_hc_mix(dump, n, layer.b.attn_mix);
-    dump.write(qwen4::layer_name("linear_attn_qkvz", n), data(layer.b.qkvz), {kQkvz});
-    dump.write(qwen4::layer_name("linear_attn_qkv_mixed", n), data(layer.b.qkvz), {kQkv});
-    dump.write(qwen4::layer_name("z", n), data(layer.b.qkvz) + kQkv, {kInner});
-    dump.write(qwen4::layer_name("beta_alpha", n), data(layer.b.ba), {kBetaAlpha});
-    dump.write(qwen4::layer_name("beta", n), data(layer.b.ba), {kVHeads, 1});
-    dump.write(qwen4::layer_name("alpha", n), data(layer.b.ba) + kVHeads, {kVHeads});
-    dump.write(qwen4::layer_name("beta_sigmoid", n), data(layer.b.beta), {kVHeads, 1});
-    dump.write(qwen4::layer_name("a_softplus", n), data(layer.b.a_softplus), {kVHeads});
-    dump.write(qwen4::layer_name("gate", n), data(layer.b.gdn_gate), {kVHeads});
+    dump.write(qwen4::layer_name("linear_attn_qkvz", n), data(layer.db.qkvz), {kQkvz});
+    dump.write(qwen4::layer_name("linear_attn_qkv_mixed", n), data(layer.db.qkvz), {kQkv});
+    dump.write(qwen4::layer_name("z", n), data(layer.db.qkvz) + kQkv, {kInner});
+    dump.write(qwen4::layer_name("beta_alpha", n), data(layer.db.ba), {kBetaAlpha});
+    dump.write(qwen4::layer_name("beta", n), data(layer.db.ba), {kVHeads, 1});
+    dump.write(qwen4::layer_name("alpha", n), data(layer.db.ba) + kVHeads, {kVHeads});
+    dump.write(qwen4::layer_name("beta_sigmoid", n), data(layer.db.beta), {kVHeads, 1});
+    dump.write(qwen4::layer_name("a_softplus", n), data(layer.db.a_softplus), {kVHeads});
+    dump.write(qwen4::layer_name("gate", n), data(layer.db.gdn_gate), {kVHeads});
     dump.write(qwen4::layer_name("conv_state_at", n), layer.conv_state_at.data(),
                {kQkv, kConvState});
-    dump.write(qwen4::layer_name("conv_output_raw", n), data(layer.b.conv_raw), {kQkv});
-    dump.write(qwen4::layer_name("conv_output_silu", n), data(layer.b.conv_out), {kQkv});
-    dump.write(qwen4::layer_name("q_conv", n), data(layer.b.conv_out), {kKHeads, kHeadDim});
-    dump.write(qwen4::layer_name("k_conv", n), data(layer.b.conv_out) + kQ, {kKHeads, kHeadDim});
-    dump.write(qwen4::layer_name("q_conv_predelta", n), data(layer.b.qk_norm), {kKHeads, kHeadDim});
-    dump.write(qwen4::layer_name("k_conv_predelta", n), data(layer.b.qk_norm) + kQ,
+    dump.write(qwen4::layer_name("conv_output_raw", n), data(layer.db.conv_raw), {kQkv});
+    dump.write(qwen4::layer_name("conv_output_silu", n), data(layer.db.conv_out), {kQkv});
+    dump.write(qwen4::layer_name("q_conv", n), data(layer.db.conv_out), {kKHeads, kHeadDim});
+    dump.write(qwen4::layer_name("k_conv", n), data(layer.db.conv_out) + kQ, {kKHeads, kHeadDim});
+    dump.write(qwen4::layer_name("q_conv_predelta", n), data(layer.db.qk_norm),
                {kKHeads, kHeadDim});
-    dump.write(qwen4::layer_name("v_conv_predelta", n), data(layer.b.conv_out) + kQk,
+    dump.write(qwen4::layer_name("k_conv_predelta", n), data(layer.db.qk_norm) + kQ,
+               {kKHeads, kHeadDim});
+    dump.write(qwen4::layer_name("v_conv_predelta", n), data(layer.db.conv_out) + kQk,
                {kVHeads, kHeadDim});
     dump.write(qwen4::layer_name("state_predelta", n), layer.state_predelta.data(),
                {kVHeads, kHeadDim, kHeadDim});
-    dump.write(qwen4::layer_name("attn_output", n), data(layer.b.attn_out), {kVHeads, kHeadDim});
-    dump.write(qwen4::layer_name("norm", n), data(layer.b.attn_norm), {kVHeads, kHeadDim});
-    dump.write(qwen4::layer_name("final_output", n), data(layer.b.final_out), {kInner});
+    dump.write(qwen4::layer_name("attn_output", n), data(layer.db.attn_out), {kVHeads, kHeadDim});
+    dump.write(qwen4::layer_name("norm", n), data(layer.db.attn_norm), {kVHeads, kHeadDim});
+    dump.write(qwen4::layer_name("final_output", n), data(layer.db.final_out), {kInner});
     dump.write(qwen4::layer_name("linear_attn_out", n), data(layer.b.block_out), {kEmbd});
-    dump.write(qwen4::layer_name("hc_combine", n), data(layer.b.combined), {kStreams, kEmbd});
-    dump_hc_mix(dump, n, layer.b.ffn_mix);
-    dump.write(qwen4::layer_name("ffn_moe_logits", n), data(layer.b.router_logits), {kExperts});
-    dump.write(qwen4::layer_name("ffn_moe_probs", n), data(layer.b.router_probs), {kExperts});
-    dump.write(qwen4::layer_name("ffn_moe_weights", n), data(layer.b.expert_w), {kExpertsUsed, 1});
-    dump.write(qwen4::layer_name("ffn_moe_weights_sum", n), data(layer.b.expert_w) + kExpertsUsed,
-               {1});
-    dump.write(qwen4::layer_name("ffn_moe_weights_sum_clamped", n),
-               data(layer.b.expert_w) + kExpertsUsed + 1, {1});
-    dump.write(qwen4::layer_name("ffn_moe_weights_norm", n),
-               data(layer.b.expert_w) + kExpertsUsed + 2, {kExpertsUsed});
-    dump.write(qwen4::layer_name("ffn_moe_gate", n), data(layer.b.exp_gate),
-               {kExpertsUsed, kExpertFf});
-    dump.write(qwen4::layer_name("ffn_moe_up", n), data(layer.b.exp_up), {kExpertsUsed, kExpertFf});
-    dump.write(qwen4::layer_name("ffn_moe_swiglu", n), data(layer.b.exp_swiglu),
-               {kExpertsUsed, kExpertFf});
-    dump.write(qwen4::layer_name("ffn_moe_down", n), data(layer.b.exp_down), {kExpertsUsed, kEmbd});
-    dump.write(qwen4::layer_name("ffn_moe_weighted", n), data(layer.b.exp_weighted),
-               {kExpertsUsed, kEmbd});
-    dump.write(qwen4::layer_name("ffn_moe_out", n), data(layer.b.moe_out), {kEmbd});
-    dump.write(qwen4::layer_name("ffn_gate", n), data(layer.b.sh_gate), {kShexpFf});
-    dump.write(qwen4::layer_name("ffn_up", n), data(layer.b.sh_up), {kShexpFf});
-    dump.write(qwen4::layer_name("ffn_swiglu", n), data(layer.b.sh_swiglu), {kShexpFf});
-    dump.write(qwen4::layer_name("ffn_shexp", n), data(layer.b.sh_out), {kEmbd});
-    dump.write(qwen4::layer_name("shared_expert_gate", n), data(layer.b.sh_inp), {1});
-    dump.write(qwen4::layer_name("shared_expert_gate_sigmoid", n), data(layer.b.sh_inp) + 1, {1});
-    dump.write(qwen4::layer_name("ffn_shexp_gated", n), data(layer.b.sh_gated), {kEmbd});
-    dump.write(qwen4::layer_name("ffn_out", n), data(layer.b.ffn_out), {kEmbd});
-    dump.write(qwen4::layer_name("l_last", n), data(layer.b.out), {kStreams, kEmbd});
-    dump.write(qwen4::layer_name("new_state", n), data(layer.b.gdn_state),
+    dump_layer_end(dump, n, layer.b);
+    dump.write(qwen4::layer_name("new_state", n), data(layer.db.gdn_state),
                {kVHeads, kHeadDim, kHeadDim});
+}
+
+// Writes a QSA layer's 57 tensors.
+// note(johnkimec): the repeats of norm are the attention blend, q, K, the pooled key, the indexer
+// query, then the FFN blend. Metal runs the q and K norms before the indexer's, though
+// build_layer_attn builds the indexer first.
+void dump_layer(qwen4::Dump &dump, const QsaLayer &layer) {
+    const auto write = [&](const char *name, MTL::Buffer *b,
+                           std::initializer_list<std::int64_t> shape) {
+        dump.write(qwen4::layer_name(name, layer.n), data(b), shape);
+    };
+    const QsaBuffers &b = layer.qb;
+    dump_hc_mix(dump, layer.n, layer.b.attn_mix);
+    write("indexer_k_raw", b.idx_raw, {kIdxDim});
+    write("Qcur_full", b.q_full, {kQFull});
+    write("Qcur_reshaped", b.q, {kQHeads, kAttnDim});
+    write("Vcur", b.v, {kKv});
+    write("Vcur", b.v, {kKvHeads, kAttnDim});
+    write("Kcur", b.k, {kKv});
+    write("norm", b.q_norm, {kQHeads, kAttnDim});
+    write("Qcur_normed", b.q_normed, {kQHeads, kAttnDim});
+    write("norm", b.k_norm, {kKvHeads, kAttnDim});
+    write("Kcur_normed", b.k_normed, {kKvHeads, kAttnDim});
+    write("Qcur", b.q_rope, {kQHeads, kAttnDim});
+    write("Kcur", b.k_rope, {kKvHeads, kAttnDim});
+    write("norm", b.idx_norm, {kIdxDim});
+    write("indexer_pool_k_new", b.idx_new, {kIdxDim});
+    write("norm", b.idx_q_norm, {kIdxHeads, kIdxDim});
+    write("indexer_k", b.idx_k, {kIdxRows, 1, kIdxDim});
+    write("indexer_q", b.idx_q, {kIdxHeads, kIdxDim});
+    write("indexer_score", b.score, {kIdxRows});
+    write("indexer_sel", b.mask, {kCells});
+    write("kq_mask_qsa", b.mask, {kCells});
+    write("attn_pregate", b.pregate, {kAttnOut});
+    write("gate_reshaped", b.gate, {kAttnOut});
+    write("gate_sigmoid", b.gate_sig, {kAttnOut});
+    write("attn_gated", b.gated, {kAttnOut});
+    write("attn_output", layer.b.block_out, {kEmbd});
+    dump_layer_end(dump, layer.n, layer.b);
 }
 
 // The numbers in the JSON array under key, e.g. "prompt_tokens": [760, 6511, ...].
@@ -884,9 +1368,13 @@ std::vector<std::uint32_t> int_array(const std::string &json, std::string_view k
     return out;
 }
 
-// The input token of every step, as dump_llama fed them: the prompt, then each generated token
-// but the last (which no step reads).
-std::vector<std::uint32_t> input_tokens(const std::filesystem::path &manifest) {
+// The token lists of a dump_llama run, from its manifest.
+struct RefTokens {
+    std::vector<std::uint32_t> prompt;
+    std::vector<std::uint32_t> generated; // greedy
+};
+
+RefTokens read_tokens(const std::filesystem::path &manifest) {
     std::ifstream f(manifest);
     if (!f) {
         throw std::runtime_error("cannot read " + manifest.string());
@@ -894,21 +1382,46 @@ std::vector<std::uint32_t> input_tokens(const std::filesystem::path &manifest) {
     std::stringstream ss;
     ss << f.rdbuf();
     const std::string json = ss.str();
-    std::vector<std::uint32_t> tokens = int_array(json, "prompt_tokens");
-    const std::vector<std::uint32_t> gen = int_array(json, "generated_tokens");
-    if (!gen.empty()) {
-        tokens.insert(tokens.end(), gen.begin(), gen.end() - 1);
+    return RefTokens{int_array(json, "prompt_tokens"), int_array(json, "generated_tokens")};
+}
+
+// Prints the tokens the engine generated next to the reference's. next holds the greedy token after
+// each step, and the last prompt token's is the first generated one. True if all match.
+bool print_generated(const std::vector<std::uint32_t> &next, const RefTokens &ref) {
+    std::size_t same = 0;
+    std::printf("generated   engine  reference\n");
+    for (std::size_t i = 0; i < ref.generated.size(); ++i) {
+        const std::uint32_t mine = next.at(ref.prompt.size() - 1 + i);
+        const bool ok = mine == ref.generated[i];
+        same += ok ? 1 : 0;
+        std::printf("%9zu %8u %10u%s\n", i, mine, ref.generated[i], ok ? "" : "  DIFFERS");
     }
-    return tokens;
+    std::printf("%zu of %zu generated tokens match\n", same, ref.generated.size());
+    return same == ref.generated.size();
 }
 
 int run_bringup(int argc, char **argv) {
-    if (argc != 4) {
-        std::fprintf(stderr, "usage: bringup model.gguf refs_dir out_dir\n");
+    const bool generate = argc == 5 && std::string_view(argv[4]) == "--generate";
+    if (argc != 4 && !generate) {
+        std::fprintf(stderr, "usage: bringup model.gguf refs_dir out_dir [--generate]\n");
         return 2;
     }
-    const std::vector<std::uint32_t> tokens =
-        input_tokens(std::filesystem::path(argv[2]) / "manifest.json");
+    const RefTokens ref = read_tokens(std::filesystem::path(argv[2]) / "manifest.json");
+    if (ref.prompt.empty() || (generate && ref.generated.empty())) {
+        return qwen4::die("the manifest has no prompt or no generated tokens");
+    }
+    // The input token of every step: the prompt, then each generated token but the last, which no
+    // step reads. When generating, tokens starts as the prompt and grows by the engine's own.
+    std::vector<std::uint32_t> tokens = ref.prompt;
+    const std::size_t n_steps =
+        ref.prompt.size() + (ref.generated.empty() ? 0 : ref.generated.size() - 1);
+    if (n_steps > kMaxTokens) {
+        return qwen4::die("more tokens than the caches hold");
+    }
+    if (!generate) {
+        tokens.insert(tokens.end(), ref.generated.begin(),
+                      ref.generated.begin() + static_cast<std::ptrdiff_t>(n_steps - tokens.size()));
+    }
     const File f = File::open(argv[1]);
     if (f.get_string("general.architecture") != "qwen4exp" ||
         f.get_uint("qwen4exp.embedding_length") != kEmbd ||
@@ -923,6 +1436,15 @@ int run_bringup(int argc, char **argv) {
         f.get_uint("qwen4exp.expert_feed_forward_length") != kExpertFf ||
         f.get_uint("qwen4exp.expert_count") != kExperts ||
         f.get_uint("qwen4exp.expert_used_count") != kExpertsUsed ||
+        f.get_uint("qwen4exp.block_count") != kLayers ||
+        f.get_uint("qwen4exp.attention.head_count") != kQHeads ||
+        f.get_uint("qwen4exp.attention.head_count_kv") != kKvHeads ||
+        f.get_uint("qwen4exp.attention.key_length") != kAttnDim ||
+        f.get_uint("qwen4exp.attention.value_length") != kAttnDim ||
+        f.get_uint("qwen4exp.rope.dimension_count") != kRopeDims ||
+        f.get_uint("qwen4exp.attention.indexer.head_count") != kIdxHeads ||
+        f.get_uint("qwen4exp.attention.indexer.key_length") != kIdxDim ||
+        f.get_uint("qwen4exp.attention.indexer.top_k") != kIdxTopK ||
         f.get_uint("qwen4exp.ple.ngram_size") != kPleNgram ||
         f.get_uint("qwen4exp.ple.heads_per_ngram") != kPlePerNgram ||
         f.get_uint("qwen4exp.ple.conv_kernel") != kPleTaps ||
@@ -931,6 +1453,15 @@ int run_bringup(int argc, char **argv) {
     }
     if (f.get_uints("qwen4exp.ple.layers") != std::vector<std::uint64_t>{kPleLayer}) {
         return qwen4::die("qwen4exp.ple.layers is not [1]");
+    }
+    // Only a QSA layer has a block size here.
+    if (f.get_uints("qwen4exp.attention.compress_ratios") !=
+        std::vector<std::uint64_t>{0, 0, 0, kIdxBlock}) {
+        return qwen4::die("qwen4exp.attention.compress_ratios is not [0, 0, 0, 4]");
+    }
+    const std::optional<double> rope_base = f.get_float("qwen4exp.rope.freq_base");
+    if (!rope_base) {
+        return qwen4::die("no qwen4exp.rope.freq_base");
     }
     const std::optional<double> rms_eps = f.get_float("qwen4exp.attention.layer_norm_rms_epsilon");
     if (!rms_eps) {
@@ -963,8 +1494,13 @@ int run_bringup(int argc, char **argv) {
     const Tensor &ple_norm_query_w = need(f, "blk.1.ple_norm_query.weight", Type::F32, kHc, 1);
     const Tensor &ple_norm_conv_w = need(f, "blk.1.ple_norm_conv.weight", Type::F32, kHc, 1);
     const Tensor &ple_conv_w = need(f, "blk.1.ple_conv1d.weight", Type::BF16, kPleTaps, kHc);
+    // The final 4 -> 1 mix and the LM head.
+    const Tensor &head_gamma = need(f, "output_hc_norm.weight", Type::F32, kHc, 1);
+    const Tensor &head_down = need(f, "output_hc_down.weight", Type::BF16, kHc, kLowRank);
+    const Tensor &head_up = need(f, "output_hc_up.weight", Type::BF16, kLowRank, kHc);
+    const Tensor &output_w = need(f, "output.weight", Type::Q8_0, kEmbd, vocab);
     std::printf("%s: %llu-token vocab, %zu steps\n", f.path.c_str(),
-                static_cast<unsigned long long>(vocab), tokens.size());
+                static_cast<unsigned long long>(vocab), n_steps);
 
     NS::AutoreleasePool *pool = NS::AutoreleasePool::alloc()->init();
     MTL::Device *device = MTL::CreateSystemDefaultDevice();
@@ -998,6 +1534,17 @@ int run_bringup(int argc, char **argv) {
         .ple_lookup = load("ple.metal", "ple_lookup"),
         .ple_gate_value = load("ple.metal", "ple_gate"),
         .ple_conv = load("ple.metal", "ple_conv"),
+        .split_q_gate = load("qsa.metal", "split_q_gate"),
+        .mul_head = load("qsa.metal", "mul_head"),
+        .rope = load("qsa.metal", "rope"),
+        .store_f16 = load("qsa.metal", "store_f16"),
+        .indexer_pool = load("qsa.metal", "indexer_pool"),
+        .indexer_gather = load("qsa.metal", "indexer_gather"),
+        .indexer_score = load("qsa.metal", "indexer_score"),
+        .indexer_mask = load("qsa.metal", "indexer_mask"),
+        .qsa_attn = load("qsa.metal", "qsa_attn"),
+        .attn_gate = load("qsa.metal", "attn_gate"),
+        .matvec_r8 = load("q8_0_matvec.metal", "q8_0_matvec_r8"),
     };
     if (std::ranges::find(pipelines, nullptr) != pipelines.end()) {
         return 1;
@@ -1013,7 +1560,7 @@ int run_bringup(int argc, char **argv) {
     MTL::Buffer *token = floats(1); // one uint32
     MTL::Buffer *x = floats(kEmbd);
     MTL::Buffer *streams = floats(kHc); // hc_init, layer 0's input
-    DeltaNetLayer layer0 = make_layer(f, 0, floats);
+    DeltaNetLayer layer0 = make_deltanet_layer(f, 0, floats);
     MTL::Buffer *ple_row_ids = floats(kPleHeads); // uint32 row numbers
     MTL::Buffer *ple_embd = floats(kPleEmbd);
     MTL::Buffer *ple_key = floats(kHc);
@@ -1029,7 +1576,11 @@ int run_bringup(int argc, char **argv) {
     // note(johnkimec): the streams with PLE added, layer 1's input. its own buffer, since l_last-0
     // is dumped after the whole step has run.
     MTL::Buffer *ple_streams = floats(kHc);
-    DeltaNetLayer layer1 = make_layer(f, 1, floats);
+    DeltaNetLayer layer1 = make_deltanet_layer(f, 1, floats);
+    DeltaNetLayer layer2 = make_deltanet_layer(f, 2, floats);
+    const QsaLayer layer3 = make_qsa_layer(f, 3, floats);
+    const HcMixBuffers head_mix = mix_buffers(floats); // norm, hc_norm, hc_gate, result_norm
+    MTL::Buffer *logits = floats(static_cast<std::uint32_t>(vocab));
     if (std::ranges::find(buffers, nullptr) != buffers.end()) {
         return qwen4::die("buffer allocation failed");
     }
@@ -1037,6 +1588,10 @@ int run_bringup(int argc, char **argv) {
     const EmbedArgs embed_args{kEmbd, kStreams};
     const PleLookupArgs ple_lookup_args{kPleHeadDim};
     const auto eps = static_cast<float>(*rms_eps);
+    const auto freq_base = static_cast<float>(*rope_base);
+    const HcMixWeights head_mix_w{weights,        head_gamma.offset, head_down.offset,
+                                  head_up.offset, p.bf16_matvec,     0};
+    std::uint32_t pos = 0; // the current step's position
     const NormArgs stream_norm_args{kEmbd, eps};
     const EltArgs stream_mul_args{kHc, 0.0F};
     const PleGateArgs ple_gate_args{kEmbd, 1.0F / std::sqrt(static_cast<float>(kEmbd)), kPleMinAbs};
@@ -1107,11 +1662,25 @@ int run_bringup(int argc, char **argv) {
         dispatch_elementwise(enc, kHc);
 
         encode_layer(enc, p, weights, layer1, ple_streams, eps);
+        encode_layer(enc, p, weights, layer2, layer1.b.out, eps);
+        encode_layer(enc, p, weights, layer3, layer2.b.out,
+                     {.eps = eps, .freq_base = freq_base, .pos = pos});
+
+        // The output norm is the same blend without inject rows. Then the LM head, a vocab-long
+        // matvec.
+        encode_hc_mix(enc, p, head_mix_w, layer3.b.out, head_mix, eps);
+        encode_matvec<8>(enc, p.matvec_r8, weights, output_w.offset, head_mix.mixed, logits, kEmbd,
+                         static_cast<std::uint32_t>(vocab));
     };
 
     qwen4::Dump dump(argv[3]);
     std::vector<float> ple_state_at(std::size_t{kHc} * kPleHist);
-    for (std::size_t step = 0; step < tokens.size(); ++step) {
+    std::vector<std::uint32_t> next; // the greedy token after each step
+    for (std::size_t step = 0; step < n_steps; ++step) {
+        pos = static_cast<std::uint32_t>(step);
+        if (step == tokens.size()) {
+            tokens.push_back(next.back()); // only when generating
+        }
         std::memcpy(token->contents(), &tokens[step], sizeof(std::uint32_t));
         // note(johnkimec): hashed on the CPU as llama.cpp does. it needs only the token ids, which
         // the CPU has before the step starts.
@@ -1120,6 +1689,7 @@ int run_bringup(int argc, char **argv) {
         // The states before this token, for the dump.
         copy_states(layer0);
         copy_states(layer1);
+        copy_states(layer2);
         std::memcpy(ple_state_at.data(), ple_hist->contents(), ple_state_at.size() * sizeof(float));
         if (qwen4::run(queue, encode) < 0) {
             return 1;
@@ -1139,8 +1709,27 @@ int run_bringup(int argc, char **argv) {
         dump.write(qwen4::layer_name("ple_conv_out", kPleLayer), data(ple_conv_out),
                    {kStreams, kEmbd});
         dump_layer(dump, layer1);
+        dump_layer(dump, layer2);
+        dump_layer(dump, layer3);
+        dump.write("h_nextn", data(layer3.b.out), {kHc});
+        dump.write("norm", data(head_mix.norm), {kStreams, kEmbd});
+        dump.write("hc_norm", data(head_mix.hc_norm), {kHc});
+        dump.write("hc_gate", data(head_mix.gate), {kHc});
+        dump.write("result_norm", data(head_mix.mixed), {kEmbd});
+        const auto n_vocab = static_cast<std::int64_t>(vocab);
+        dump.write("result_output", data(logits), {n_vocab});
+        dump.write("logits", data(logits), {n_vocab});
+
+        // The first of the largest logits, as dump_llama picks it.
+        const std::span<const float> row(data(logits), vocab);
+        next.push_back(static_cast<std::uint32_t>(std::ranges::max_element(row) - row.begin()));
     }
-    std::printf("wrote %zu steps to %s\n", tokens.size(), argv[3]);
+    std::printf("wrote %zu steps to %s\nnext tokens:", n_steps, argv[3]);
+    for (const std::uint32_t t : next) {
+        std::printf(" %u", t);
+    }
+    std::printf("\n");
+    const bool same = !generate || print_generated(next, ref);
 
     for (MTL::Buffer *b : buffers) {
         b->release();
@@ -1151,7 +1740,7 @@ int run_bringup(int argc, char **argv) {
     }
     device->release();
     pool->release();
-    return 0;
+    return same ? 0 : 1;
 }
 
 } // namespace
