@@ -2623,6 +2623,18 @@ int run_bringup(int argc, char **argv) {
         return qwen4::die("buffer allocation failed");
     }
 
+    // The weights and buffers mapped for the GPU now, not when the first command buffer uses them.
+    // note(johnkimec): llama.cpp does the same while it loads a model (ggml_metal_buffer_rset_init
+    // in ggml-metal-device.m), so its prompt time does not include this either.
+    const auto map_start = std::chrono::steady_clock::now();
+    MTL::ResidencySet *resident = qwen4::make_resident(device, buffers);
+    if (resident == nullptr) {
+        return 1;
+    }
+    queue->addResidencySet(resident);
+    const std::chrono::duration<double, std::milli> map_ms =
+        std::chrono::steady_clock::now() - map_start;
+
     const EmbedArgs embed_args{kEmbd, kStreams};
     const float eps = config.eps;
     const HcMixWeights head_mix_w{weights, head_gamma, head_down, head_up, 0};
@@ -2849,6 +2861,7 @@ int run_bringup(int argc, char **argv) {
         std::printf("wrote %zu steps to %s\n", n_steps, opts->out.c_str());
     }
     const bool same = !generate || print_generated(top, ref);
+    std::printf("mapping the weights: %.0f ms, before the prompt\n", map_ms.count());
     std::printf("prompt: %.1f tok/s over %zu tokens, %zu of them in batches of %u\n",
                 static_cast<double>(ref.prompt.size()) * 1e3 / prompt_ms, ref.prompt.size(), first,
                 kBatch);
@@ -2861,6 +2874,8 @@ int run_bringup(int argc, char **argv) {
         profile->print();
     }
 
+    resident->endResidency();
+    resident->release();
     for (MTL::Buffer *b : buffers) {
         b->release();
     }

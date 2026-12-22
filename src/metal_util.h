@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 
 namespace qwen4 {
@@ -36,6 +37,11 @@ MTL::ComputePipelineState *make_pipeline(MTL::Device *device, const std::string 
 // nullptr if Metal refuses (for example when `bytes` is over maxBufferLength). The caller owns
 // the buffer and must release() it before unmapping.
 MTL::Buffer *new_no_copy_buffer(MTL::Device *device, const void *ptr, std::uint64_t bytes);
+
+// Asks for all buffers to stay mapped for the GPU and returns once they are. Without it the first
+// command buffer that uses a buffer waits for that. nullptr after printing why. The caller owns the
+// set, adds it to its queue, and must call endResidency() and release() before the buffers go.
+MTL::ResidencySet *make_resident(MTL::Device *device, std::span<MTL::Buffer *const> buffers);
 
 // Fills one compute pass: set the pipeline, buffers and bytes, and dispatch.
 using Encode = std::function<void(MTL::ComputeCommandEncoder *)>;

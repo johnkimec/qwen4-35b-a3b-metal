@@ -93,6 +93,24 @@ MTL::Buffer *new_no_copy_buffer(MTL::Device *device, const void *ptr, std::uint6
     return device->newBuffer(ptr, bytes, MTL::ResourceStorageModeShared, nullptr);
 }
 
+MTL::ResidencySet *make_resident(MTL::Device *device, std::span<MTL::Buffer *const> buffers) {
+    auto *desc = MTL::ResidencySetDescriptor::alloc()->init();
+    desc->setInitialCapacity(buffers.size());
+    NS::Error *err = nullptr;
+    MTL::ResidencySet *set = device->newResidencySet(desc, &err);
+    desc->release();
+    if (set == nullptr) {
+        die("cannot make a residency set", err);
+        return nullptr;
+    }
+    for (const MTL::Buffer *b : buffers) {
+        set->addAllocation(b);
+    }
+    set->commit();
+    set->requestResidency();
+    return set;
+}
+
 double run(MTL::CommandQueue *queue, const Encode &encode) {
     // note(johnkimec): commandBuffer() and computeCommandEncoder() are autoreleased, so each
     // run gets its own pool. without it they pile up across runs.
