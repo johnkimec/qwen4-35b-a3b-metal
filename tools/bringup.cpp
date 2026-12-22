@@ -133,6 +133,7 @@ constexpr std::uint32_t kEltThreads = 256;
 constexpr std::uint32_t kSimdGroups = 4; // per matvec threadgroup
 constexpr std::uint32_t kSimdWidth = 32;
 constexpr std::uint32_t kExpertRows = 4; // rows of an expert per set, R in q4k_matvec_id
+constexpr std::uint32_t kAttnGroups = 8; // SIMD groups per head in qsa_attn, 32 cells each
 
 // Same layout as EmbedArgs in embed.metal.
 struct EmbedArgs {
@@ -1239,7 +1240,8 @@ void encode_qsa(Encoder &enc, const Pipelines &p, const Weights &weights, const 
     enc.setBuffer(b.mask, 0, 3);
     enc.setBuffer(b.pregate, 0, 4);
     enc.setBytes(&attn_args, sizeof(attn_args), 5);
-    enc.dispatchThreadgroups(MTL::Size(kQHeads, 1, 1), MTL::Size(kSimdWidth, 1, 1));
+    enc.dispatchThreadgroups(MTL::Size(kQHeads, 1, 1),
+                             MTL::Size(NS::UInteger{kAttnGroups} * kSimdWidth, 1, 1));
 
     // gate_sigmoid-N and attn_gated-N, then attn_output-N, back to the hidden size.
     enc.setComputePipelineState(p.attn_gate);

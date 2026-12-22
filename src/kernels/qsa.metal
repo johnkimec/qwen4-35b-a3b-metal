@@ -181,14 +181,16 @@ kernel void indexer_mask(device const float* score [[buffer(0)]],
 struct AttnArgs {
     uint n_heads;    // query heads
     uint n_kv_heads; // K and V heads, each read by n_heads / n_kv_heads query heads
-    uint head_dim;   // a multiple of 128
+    uint head_dim;   // 128 or 256
     uint n_cells;    // cache rows
     float scale;     // 1 / sqrt(head_dim)
 };
 
-// attn_pregate: softmax(q . k * scale) over the kept cells, times v. One threadgroup of one SIMD
-// group per query head. Follows kernel_flash_attn_ext_vec with an f16 cache (fa_vec_common.metal):
-// 32 kept cells at a time, with a running max and sum for the softmax.
+// attn_pregate: softmax(q . k * scale) over the kept cells, times v. One threadgroup per query
+// head. Each SIMD group takes 32 cells at a time and keeps its own running max and sum for the
+// softmax, then the groups' results are merged.
+// Follows kernel_flash_attn_ext_vec with an f16 cache (fa_vec_common.metal), and the merge follows
+// kernel_flash_attn_ext_vec_reduce (fa_aux.metal).
 // note(johnkimec): q is rounded to f16 before the dots, as that kernel does (FA_TYPES in
 // fa_vec_f16.metal). fp32 q alone is rel 3.4e-4 off the reference. scores and sums are fp32.
 kernel void qsa_attn(device const float4* q    [[buffer(0)]],
@@ -198,9 +200,15 @@ kernel void qsa_attn(device const float4* q    [[buffer(0)]],
                      device float4* out        [[buffer(4)]],
                      constant AttnArgs& a      [[buffer(5)]],
                      uint h    [[threadgroup_position_in_grid]],
+                     uint sg   [[simdgroup_index_in_threadgroup]],
+                     uint n_sg [[simdgroups_per_threadgroup]],
                      uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint kChunk = 32;
-    constexpr uint kMaxParts = 4; // float4s per lane, head_dim up to 512
+    constexpr uint kMaxParts = 2;  // float4s per lane, head_dim up to 256
+    constexpr uint kMaxGroups = 8; // SIMD groups per threadgroup
+    threadgroup float group_top[kMaxGroups];
+    threadgroup float group_sum[kMaxGroups];
+    threadgroup float4 group_o[kMaxGroups * kMaxParts * 32];
     const uint n4 = a.head_dim / 4;
     const uint parts = n4 / 32;
     const uint row4 = a.n_kv_heads * n4;
@@ -215,12 +223,11 @@ kernel void qsa_attn(device const float4* q    [[buffer(0)]],
     }
     float sum = 0.0f;
     float top = -FLT_MAX / 2;
-    uint c = 0;
-    while (c < a.n_cells) {
+    for (uint c0 = sg * kChunk; c0 < a.n_cells; c0 += n_sg * kChunk) {
         uint cells[kChunk];
         float s[kChunk];
         uint n = 0;
-        for (; c < a.n_cells && n < kChunk; ++c) {
+        for (uint c = c0; c < min(c0 + kChunk, a.n_cells); ++c) {
             if (mask[c] >= 0.0f) {
                 cells[n++] = c;
             }
@@ -248,9 +255,36 @@ kernel void qsa_attn(device const float4* q    [[buffer(0)]],
             }
         }
     }
-    const float inv = 1.0f / sum;
+
+    // The merge. Each group's numbers are relative to its own max, so they are scaled to the
+    // largest one first. A group without a kept cell has sum 0 and adds nothing.
+    if (lane == 0) {
+        group_top[sg] = top;
+        group_sum[sg] = sum;
+    }
     for (uint j = 0; j < parts; ++j) {
-        out[h * n4 + lane + 32 * j] = o[j] * inv;
+        group_o[(sg * kMaxParts + j) * 32 + lane] = o[j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0) {
+        return;
+    }
+    float all_top = group_top[0];
+    for (uint g = 1; g < n_sg; ++g) {
+        all_top = max(all_top, group_top[g]);
+    }
+    float all_sum = 0.0f;
+    float4 all_o[kMaxParts] = {float4(0.0f), float4(0.0f)};
+    for (uint g = 0; g < n_sg; ++g) {
+        const float shrink = exp(group_top[g] - all_top);
+        all_sum += group_sum[g] * shrink;
+        for (uint j = 0; j < parts; ++j) {
+            all_o[j] += group_o[(g * kMaxParts + j) * 32 + lane] * shrink;
+        }
+    }
+    const float inv = 1.0f / all_sum;
+    for (uint j = 0; j < parts; ++j) {
+        out[h * n4 + lane + 32 * j] = all_o[j] * inv;
     }
 }
 
