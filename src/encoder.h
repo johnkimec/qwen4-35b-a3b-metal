@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -45,8 +46,8 @@ class Profile {
 
   private:
     friend class Encoder;
-    friend double run_encoder(MTL::CommandQueue *queue, const AccessMap &access,
-                              const std::function<void(class Encoder &)> &encode, Profile *profile);
+    friend double run_pass(MTL::CommandBuffer *cb, const std::function<void()> &while_running,
+                           Profile *profile);
 
     struct Row {
         double ms = 0;
@@ -69,7 +70,9 @@ class Profile {
 };
 
 // Records the dispatches of one token with Metal's own calls, then encodes them so that dispatches
-// which do not depend on each other run at the same time.
+// which do not depend on each other run at the same time. The record is kept from token to token.
+// The steps and what they depend on never change, only some arguments, offsets and sizes do, and
+// rewrite() replaces those.
 //
 // Each dispatch goes into the first batch after everything it depends on. It depends on the last
 // writer of each buffer it uses, and for a buffer it writes also on the readers since then. A
@@ -89,6 +92,15 @@ class Encoder {
     void setBytes(const void *bytes, NS::UInteger length, NS::UInteger index);
     void dispatchThreads(MTL::Size threads, MTL::Size per_group);
     void dispatchThreadgroups(MTL::Size groups, MTL::Size per_group);
+
+    // The number of dispatches so far, the position of the next one.
+    std::size_t size() const { return dispatches_.size(); }
+
+    // The next dispatches replace the recorded ones from position first on, until end_rewrite().
+    // They must be the same kernels on the same buffers, so every batch stays as it is. Throws
+    // std::logic_error on another kernel.
+    void rewrite(std::size_t first) { at_ = first; }
+    void end_rewrite() { at_.reset(); }
 
     // Encodes everything recorded into cb. With a profile it keeps the recorded order, one step at
     // a time, so each group's time is its own.
@@ -127,15 +139,20 @@ class Encoder {
 
     const AccessMap &access_;
     const char *group_ = "rest";
-    Dispatch now_; // what is bound
+    Dispatch now_;                  // what is bound
+    std::optional<std::size_t> at_; // the next dispatch to replace
     std::vector<Dispatch> dispatches_;
     std::vector<std::vector<std::size_t>> batches_; // indices into dispatches_
     std::unordered_map<const MTL::Buffer *, Free> free_;
 };
 
-// One command buffer (encode, commit, wait), as run() in metal_util.h, on an Encoder. Returns its
-// GPU time in ms, or -1 if it failed. profile may be nullptr.
-double run_encoder(MTL::CommandQueue *queue, const AccessMap &access,
-                   const std::function<void(Encoder &)> &encode, Profile *profile);
+// A command buffer with everything enc holds, ready for run_pass. The caller owns it until then.
+// profile may be nullptr.
+MTL::CommandBuffer *encode_pass(MTL::CommandQueue *queue, const Encoder &enc, Profile *profile);
+
+// Commits cb, calls while_running on the CPU, waits and releases cb. Returns its GPU time in ms, or
+// -1 if it failed.
+double run_pass(MTL::CommandBuffer *cb, const std::function<void()> &while_running,
+                Profile *profile);
 
 } // namespace qwen4

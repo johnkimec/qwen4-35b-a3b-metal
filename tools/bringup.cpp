@@ -179,6 +179,15 @@ struct HcArgs {
     std::uint32_t n_streams;
 };
 
+// Same layout as HcMixArgs in hc.metal.
+struct HcMixArgs {
+    std::uint32_t n_embd;
+    std::uint32_t n_streams;
+    std::uint32_t n_low;
+    std::uint32_t n_down;
+    float eps;
+};
+
 // Same layout as GateArgs in deltanet.metal.
 struct GateArgs {
     std::uint32_t n_heads;
@@ -408,14 +417,12 @@ void encode_matvec(Encoder &enc, MTL::ComputePipelineState *pso, const Weights &
 }
 
 // The weights of one build_hc_mix. down_inject holds 256 low-rank down rows, then n_inject inject
-// rows (one per stream, none in the final mix). matvec is the pipeline for
-// down_inject's and up's type.
+// rows (one per stream, none in the final mix). Both matrices are Q8_0 or both are BF16.
 struct HcMixWeights {
     const Weights &weights;
     const Tensor &gamma;
     const Tensor &down_inject;
     const Tensor &up;
-    MTL::ComputePipelineState *matvec;
     std::uint32_t n_inject = kStreams;
 };
 
@@ -436,9 +443,12 @@ struct Pipelines {
     MTL::ComputePipelineState *rms_norm;
     MTL::ComputePipelineState *mul;
     MTL::ComputePipelineState *scale;
-    MTL::ComputePipelineState *silu;
     MTL::ComputePipelineState *matvec;
-    MTL::ComputePipelineState *hc_pre;
+    MTL::ComputePipelineState *hc_norm;
+    MTL::ComputePipelineState *hc_down_q8_0;
+    MTL::ComputePipelineState *hc_down_bf16;
+    MTL::ComputePipelineState *hc_up_mix_q8_0;
+    MTL::ComputePipelineState *hc_up_mix_bf16;
     MTL::ComputePipelineState *bf16_matvec;
     MTL::ComputePipelineState *gdn_gates;
     MTL::ComputePipelineState *gdn_conv;
@@ -471,52 +481,43 @@ struct Pipelines {
 // build_hc_mix: the 4 residual streams in, the block's input (mixed) and the inject weights out.
 void encode_hc_mix(Encoder &enc, const Pipelines &p, const HcMixWeights &w, MTL::Buffer *streams,
                    const HcMixBuffers &b, float eps) {
-    const NormArgs norm_args{kEmbd, eps};
-    const EltArgs mul_args{kHc, 0.0F};
-    const EltArgs scale_args{kLowRank + w.n_inject, 1.0F / kStreams};
-    const EltArgs silu_args{kLowRank, 0.0F};
-    const HcArgs hc_args{kEmbd, kStreams};
+    const HcMixArgs args{kEmbd, kStreams, kLowRank, kLowRank + w.n_inject, eps};
+    const auto groups = [](std::uint32_t rows) {
+        return MTL::Size((rows + kSimdGroups - 1) / kSimdGroups, 1, 1);
+    };
+    const MTL::Size per_group(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1);
 
     enc.group("blends");
-    // norm: each stream normalised on its own.
-    enc.setComputePipelineState(p.rms_norm);
+    // norm, each stream normalised on its own, and hc_norm, times each stream's gamma. One
+    // 8192-number vector from here.
+    enc.setComputePipelineState(p.hc_norm);
     enc.setBuffer(streams, 0, 0);
-    enc.setBuffer(b.norm, 0, 1);
-    enc.setBytes(&norm_args, sizeof(norm_args), 2);
+    w.weights.bind(enc, w.gamma, 1);
+    enc.setBuffer(b.norm, 0, 2);
+    enc.setBuffer(b.hc_norm, 0, 3);
+    enc.setBytes(&args, sizeof(args), 4);
     enc.dispatchThreadgroups(MTL::Size(kStreams, 1, 1), MTL::Size(kNormThreads, 1, 1));
 
-    // hc_norm: times each stream's gamma. One 8192-number vector from here.
-    enc.setComputePipelineState(p.mul);
-    enc.setBuffer(b.norm, 0, 0);
-    w.weights.bind(enc, w.gamma, 1);
-    enc.setBuffer(b.hc_norm, 0, 2);
-    enc.setBytes(&mul_args, sizeof(mul_args), 3);
-    dispatch_elementwise(enc, kHc);
+    // lo (rows 0 to 255) and hc_inject (rows 256 to 259), all times 1/4, and silu(lo).
+    const bool q8_0 = w.up.type == qwen4::gguf::Type::Q8_0;
+    enc.setComputePipelineState(q8_0 ? p.hc_down_q8_0 : p.hc_down_bf16);
+    w.weights.bind(enc, w.down_inject, 0);
+    enc.setBuffer(b.hc_norm, 0, 1);
+    enc.setBuffer(b.lo_inject, 0, 2);
+    enc.setBuffer(b.lo, 0, 3);
+    enc.setBytes(&args, sizeof(args), 4);
+    enc.dispatchThreadgroups(groups(args.n_down), per_group);
 
-    // lo (rows 0 to 255) and hc_inject (rows 256 to 259) from one matvec, all times 1/4.
-    encode_matvec(enc, w.matvec, w.weights, w.down_inject, b.hc_norm, b.lo_inject, kHc,
-                  kLowRank + w.n_inject);
-    enc.setComputePipelineState(p.scale);
-    enc.setBuffer(b.lo_inject, 0, 0);
-    enc.setBuffer(b.lo_inject, 0, 1);
-    enc.setBytes(&scale_args, sizeof(scale_args), 2);
-    dispatch_elementwise(enc, kLowRank + w.n_inject);
-
-    // hc_gate: silu(lo), then back up to 8192.
-    enc.setComputePipelineState(p.silu);
-    enc.setBuffer(b.lo_inject, 0, 0);
+    // hc_gate, back up to 8192, and hc_mixed, each stream times sigmoid(its gate), then the mean
+    // of the streams.
+    enc.setComputePipelineState(q8_0 ? p.hc_up_mix_q8_0 : p.hc_up_mix_bf16);
+    w.weights.bind(enc, w.up, 0);
     enc.setBuffer(b.lo, 0, 1);
-    enc.setBytes(&silu_args, sizeof(silu_args), 2);
-    dispatch_elementwise(enc, kLowRank);
-    encode_matvec(enc, w.matvec, w.weights, w.up, b.lo, b.gate, kLowRank, kHc);
-
-    // hc_mixed: each stream times sigmoid(its gate), then the mean of the streams.
-    enc.setComputePipelineState(p.hc_pre);
-    enc.setBuffer(b.hc_norm, 0, 0);
-    enc.setBuffer(b.gate, 0, 1);
-    enc.setBuffer(b.mixed, 0, 2);
-    enc.setBytes(&hc_args, sizeof(hc_args), 3);
-    dispatch_elementwise(enc, kEmbd);
+    enc.setBuffer(b.hc_norm, 0, 2);
+    enc.setBuffer(b.gate, 0, 3);
+    enc.setBuffer(b.mixed, 0, 4);
+    enc.setBytes(&args, sizeof(args), 5);
+    enc.dispatchThreadgroups(groups(kEmbd), per_group);
 }
 
 // The weights every layer has (both blends and the MoE FFN), looked up as blk.N.*. They point into
@@ -1006,8 +1007,7 @@ void encode_experts(Encoder &enc, const Pipelines &p, const Weights &weights, co
 // for layer N, with .1 and .2 for repeats in the layer.
 void encode_attn_blend(Encoder &enc, const Pipelines &p, const Weights &weights,
                        const LayerWeights &w, const LayerBuffers &b, MTL::Buffer *in, float eps) {
-    const HcMixWeights attn_mix_w{weights, *w.attn_gamma, *w.attn_down_inject, *w.attn_up,
-                                  p.matvec};
+    const HcMixWeights attn_mix_w{weights, *w.attn_gamma, *w.attn_down_inject, *w.attn_up};
     encode_hc_mix(enc, p, attn_mix_w, in, b.attn_mix, eps);
 }
 
@@ -1281,8 +1281,7 @@ void encode_qsa(Encoder &enc, const Pipelines &p, const Weights &weights, const 
 // in is the layer's input streams. The result goes to b.out.
 void encode_layer_end(Encoder &enc, const Pipelines &p, const Weights &weights,
                       const LayerWeights &w, const LayerBuffers &b, MTL::Buffer *in, float eps) {
-    const HcMixWeights ffn_mix_w{weights, *w.ffn_gamma, *w.ffn_down_inject, *w.ffn_up,
-                                 p.bf16_matvec};
+    const HcMixWeights ffn_mix_w{weights, *w.ffn_gamma, *w.ffn_down_inject, *w.ffn_up};
     const HcArgs post_args{kEmbd, kStreams};
     const EltArgs swiglu_args{kShexpFf, 0.0F};
     const EltArgs shexp_gate_args{kEmbd, 0.0F};
@@ -1642,16 +1641,36 @@ struct Top2 {
 };
 
 Top2 top_two(std::span<const float> logits) {
+    // note(johnkimec): the largest of each block first, one maximum per lane, which the compiler
+    // turns into vector code. only a block that beats the second best so far is searched, and there
+    // are few of those among 248320 logits.
+    constexpr std::size_t kBlock = 512;
+    constexpr std::size_t kLanes = 16;
     Top2 t;
-    for (std::uint32_t i = 0; i < logits.size(); ++i) {
-        if (logits[i] > t.logit) {
-            t.second_id = t.id;
-            t.second_logit = t.logit;
-            t.id = i;
-            t.logit = logits[i];
-        } else if (logits[i] > t.second_logit) {
-            t.second_id = i;
-            t.second_logit = logits[i];
+    for (std::size_t first = 0; first < logits.size(); first += kBlock) {
+        const auto block = logits.subspan(first, std::min(kBlock, logits.size() - first));
+        std::array<float, kLanes> top{};
+        top.fill(-std::numeric_limits<float>::infinity());
+        for (std::size_t i = 0; i + kLanes <= block.size(); i += kLanes) {
+            for (std::size_t k = 0; k < kLanes; ++k) {
+                top[k] = std::max(top[k], block[i + k]);
+            }
+        }
+        // A last block that does not fill the lanes is always searched.
+        if (block.size() % kLanes == 0 && *std::ranges::max_element(top) <= t.second_logit) {
+            continue;
+        }
+        for (std::size_t i = 0; i < block.size(); ++i) {
+            const auto id = static_cast<std::uint32_t>(first + i);
+            if (block[i] > t.logit) {
+                t.second_id = t.id;
+                t.second_logit = t.logit;
+                t.id = id;
+                t.logit = block[i];
+            } else if (block[i] > t.second_logit) {
+                t.second_id = id;
+                t.second_logit = block[i];
+            }
         }
     }
     return t;
@@ -1903,9 +1922,12 @@ int run_bringup(int argc, char **argv) {
         .rms_norm = load("rms_norm.metal", "rms_norm"),
         .mul = load("elementwise.metal", "mul_f32"),
         .scale = load("elementwise.metal", "scale_f32"),
-        .silu = load("elementwise.metal", "silu_f32"),
         .matvec = load("q8_0_matvec.metal", "q8_0_matvec_r1"),
-        .hc_pre = load("hc.metal", "hc_pre_gated"),
+        .hc_norm = load("hc.metal", "hc_norm"),
+        .hc_down_q8_0 = load("hc.metal", "hc_down_q8_0"),
+        .hc_down_bf16 = load("hc.metal", "hc_down_bf16"),
+        .hc_up_mix_q8_0 = load("hc.metal", "hc_up_mix_q8_0"),
+        .hc_up_mix_bf16 = load("hc.metal", "hc_up_mix_bf16"),
         .bf16_matvec = load("bf16_matvec.metal", "bf16_matvec_r1"),
         .gdn_gates = load("deltanet.metal", "gdn_gates"),
         .gdn_conv = load("deltanet.metal", "gdn_conv"),
@@ -1974,10 +1996,18 @@ int run_bringup(int argc, char **argv) {
 
     const EmbedArgs embed_args{kEmbd, kStreams};
     const float eps = config.eps;
-    const HcMixWeights head_mix_w{weights, head_gamma, head_down, head_up, p.bf16_matvec, 0};
-    std::uint32_t pos = 0;               // the current step's position
+    const HcMixWeights head_mix_w{weights, head_gamma, head_down, head_up, 0};
     MTL::Buffer *last_streams = nullptr; // the last layer's output
-    const std::function<void(Encoder &)> encode = [&](Encoder &enc) {
+    // A QSA layer at position pos. Its arguments, cache offsets and sizes are the only things that
+    // change from token to token.
+    std::vector<std::size_t> layer_first(n_layers); // each layer's first dispatch
+    std::vector<MTL::Buffer *> layer_in(n_layers);  // and its input streams
+    const auto encode_qsa_layer = [&](Encoder &enc, const QsaLayer &layer, MTL::Buffer *in,
+                                      std::uint32_t pos) {
+        encode_layer(enc, p, weights, layer, in,
+                     {.eps = eps, .freq_base = config.freq_base, .pos = pos});
+    };
+    const auto encode = [&](Encoder &enc) {
         enc.group("rest");
         // Embedding: x, and the streams as 4 copies of it (hc_init).
         enc.setComputePipelineState(p.embed);
@@ -1994,13 +2024,14 @@ int run_bringup(int argc, char **argv) {
                 encode_ple(enc, p, weights, ple, in, eps);
                 in = ple.streams;
             }
+            layer_first[i] = enc.size();
+            layer_in[i] = in;
             if (const auto *deltanet = std::get_if<DeltaNetLayer>(&layers[i])) {
                 encode_layer(enc, p, weights, *deltanet, in, eps);
                 in = deltanet->b.out;
             } else {
                 const auto &qsa = std::get<QsaLayer>(layers[i]);
-                encode_layer(enc, p, weights, qsa, in,
-                             {.eps = eps, .freq_base = config.freq_base, .pos = pos});
+                encode_qsa_layer(enc, qsa, in, 0);
                 in = qsa.b.out;
             }
         }
@@ -2012,6 +2043,23 @@ int run_bringup(int argc, char **argv) {
         enc.group("LM head");
         encode_matvec<8>(enc, p.matvec_r8, weights, output_w, head_mix.mixed, logits, kEmbd,
                          static_cast<std::uint32_t>(vocab));
+    };
+
+    // Every step's dispatches, recorded once for position 0.
+    Encoder plan(access);
+    encode(plan);
+    qwen4::Profile *const prof = profile ? &*profile : nullptr;
+    // The command buffer of one step. A step's number is its token's position.
+    const auto encode_step = [&](std::size_t step) {
+        const auto pos = static_cast<std::uint32_t>(step);
+        for (std::size_t i = 0; i < n_layers; ++i) {
+            if (const auto *qsa = std::get_if<QsaLayer>(&layers[i])) {
+                plan.rewrite(layer_first[i]);
+                encode_qsa_layer(plan, *qsa, layer_in[i], pos);
+            }
+        }
+        plan.end_rewrite();
+        return qwen4::encode_pass(queue, plan, prof);
     };
 
     qwen4::Dump dump(dumping ? opts->out : std::filesystem::path());
@@ -2030,7 +2078,8 @@ int run_bringup(int argc, char **argv) {
             if (const auto *deltanet = std::get_if<DeltaNetLayer>(&layers[i])) {
                 dump_layer(dump, *deltanet);
             } else {
-                dump_layer(dump, std::get<QsaLayer>(layers[i]), pos + 1);
+                dump_layer(dump, std::get<QsaLayer>(layers[i]),
+                           static_cast<std::uint32_t>(step) + 1);
             }
         }
         dump.write("h_nextn", data(last_streams), {kHc});
@@ -2047,12 +2096,12 @@ int run_bringup(int argc, char **argv) {
     // Time spent on the generated tokens that are fed back in, dumps left out.
     std::chrono::duration<double, std::milli> decode_ms{0};
     double decode_gpu_ms = 0;
+    MTL::CommandBuffer *next = nullptr; // the next step, already encoded
     for (std::size_t step = 0; step < n_steps; ++step) {
         if (profile && step == ref.prompt.size()) {
             profile->clear(); // the prompt's first steps read weights from the SSD
         }
         const auto t0 = std::chrono::steady_clock::now();
-        pos = static_cast<std::uint32_t>(step);
         if (step == tokens.size()) {
             tokens.push_back(top.back().id); // only when generating
         }
@@ -2080,8 +2129,19 @@ int run_bringup(int argc, char **argv) {
                 }
             }
         }
-        const double gpu_ms =
-            qwen4::run_encoder(queue, access, encode, profile ? &*profile : nullptr);
+        // note(johnkimec): the next step is encoded while the GPU runs this one. it needs only its
+        // position, since the token and the PLE rows are read from buffers when it starts. a
+        // profile reads one step's timestamps before it can take the next one's.
+        MTL::CommandBuffer *cb = next != nullptr ? next : encode_step(step);
+        next = nullptr;
+        const double gpu_ms = qwen4::run_pass(
+            cb,
+            [&] {
+                if (prof == nullptr && step + 1 < n_steps) {
+                    next = encode_step(step + 1);
+                }
+            },
+            prof);
         if (gpu_ms < 0) {
             return 1;
         }

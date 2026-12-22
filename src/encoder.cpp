@@ -134,6 +134,14 @@ void Encoder::add(MTL::Size size, MTL::Size per_group, bool threads) {
     now_.per_group = per_group;
     now_.threads = threads;
     now_.group = group_;
+    if (at_) {
+        Dispatch &old = dispatches_.at((*at_)++);
+        if (old.pso != now_.pso) {
+            throw std::logic_error("rewrite() with another kernel");
+        }
+        old = now_;
+        return;
+    }
 
     const auto each_buffer = [&](const auto &f) {
         for (std::size_t i = 0; i < kMaxIndex; ++i) {
@@ -225,15 +233,21 @@ void Encoder::encode(MTL::CommandBuffer *cb, Profile *profile) const {
     }
 }
 
-double run_encoder(MTL::CommandQueue *queue, const AccessMap &access,
-                   const std::function<void(Encoder &)> &encode, Profile *profile) {
-    // note(johnkimec): the command buffer and the encoders are autoreleased, so a pool per run.
+MTL::CommandBuffer *encode_pass(MTL::CommandQueue *queue, const Encoder &enc, Profile *profile) {
+    // note(johnkimec): the command buffer and the encoders are autoreleased, so a pool per pass.
+    // retain() keeps the command buffer past it.
     NS::AutoreleasePool *pool = NS::AutoreleasePool::alloc()->init();
-    MTL::CommandBuffer *cb = queue->commandBuffer();
-    Encoder enc(access);
-    encode(enc);
+    MTL::CommandBuffer *cb = queue->commandBuffer()->retain();
     enc.encode(cb, profile);
+    pool->release();
+    return cb;
+}
+
+double run_pass(MTL::CommandBuffer *cb, const std::function<void()> &while_running,
+                Profile *profile) {
+    NS::AutoreleasePool *pool = NS::AutoreleasePool::alloc()->init();
     cb->commit();
+    while_running();
     cb->waitUntilCompleted();
     const bool ok = cb->status() == MTL::CommandBufferStatusCompleted;
     if (!ok) {
@@ -243,6 +257,7 @@ double run_encoder(MTL::CommandQueue *queue, const AccessMap &access,
     if (ok && profile != nullptr) {
         profile->collect(ms);
     }
+    cb->release();
     pool->release();
     return ok ? ms : -1.0;
 }
