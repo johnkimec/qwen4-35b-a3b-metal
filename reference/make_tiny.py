@@ -25,6 +25,25 @@ SHRINK = {
     "num_mtp_layers": 0,
     "mtp_layer_types": None,
 }
+
+# note(johnkimec): transformers starts these at 0 or 1. an all-zero PLE conv outputs 0 and a norm
+# weight of 1 does nothing, so a reference built from them cannot catch an engine that skips them.
+# (name ending, mean, std, min, max) of the values in the official Q4_K_M GGUF, over all layers.
+FILL = (
+    (".attn_hyper_connection.hc_norm.weight", 1.02, 0.65, -5.5, 14.0),
+    (".mlp_hyper_connection.hc_norm.weight", 1.20, 0.65, -1.5, 8.1),
+    (".hyper_connection_mixer.hc_norm.weight", 3.37, 1.47, 0.46, 11.1),
+    (".linear_attn.norm.weight", 1.10, 0.18, 0.79, 1.87),
+    (".linear_attn.dt_bias", -4.22, 2.34, -10.5, 5.8),
+    (".ple.conv1d.weight", -0.0018, 0.0065, -0.32, 0.054),
+    (".ple.norm_conv.weight", 0.85, 0.075, 0.50, 1.25),
+    (".ple.norm_key.weight", 0.92, 0.16, 0.64, 2.48),
+    (".ple.norm_query.weight", 0.92, 0.16, 0.64, 2.48),
+    (".indexer.k_layernorm.weight", 1.20, 0.32, -0.02, 2.11),
+    (".indexer.q_layernorm.weight", 1.21, 0.28, -0.05, 2.13),
+    (".self_attn.k_norm.weight", 1.51, 0.22, -0.02, 3.02),
+    (".self_attn.q_norm.weight", 1.48, 0.20, -0.01, 2.06),
+)
 DROP = ("model_type", "architectures", "mtp", "mtp_num_hidden_layers", "transformers_version")
 
 
@@ -43,6 +62,36 @@ def tiny_config(src: Path) -> Qwen4MoeTextConfig:
     if text.get("layer_types"):
         text["layer_types"] = text["layer_types"][: SHRINK["num_hidden_layers"]]
     return Qwen4MoeTextConfig(**text)
+
+
+def is_constant(p: torch.Tensor) -> bool:
+    return p.numel() > 1 and bool((p == p.flatten()[0]).all())
+
+
+@torch.no_grad()
+def fill_constants(model: Qwen4MoeForCausalLM, seed: int) -> int:
+    """Give every constant parameter random values from FILL. Returns how many it filled.
+    Raises if one has no FILL entry or is still constant."""
+    # note(johnkimec): its own generator, so the other weights stay those of the global seed.
+    gen = torch.Generator().manual_seed(seed)
+    n = 0
+    for name, p in model.named_parameters():
+        if not is_constant(p):
+            continue
+        rule = next((f for f in FILL if name.endswith(f[0])), None)
+        if rule is None:
+            raise RuntimeError(f"{name} is constant and has no FILL entry")
+        _, mean, std, lo, hi = rule
+        v = (torch.randn(p.shape, generator=gen) * std + mean).clamp(lo, hi)
+        # note(johnkimec): FILL holds GGUF values. the converter adds 1 to norms stored around 0,
+        # which are the ones transformers starts at 0. the conv starts at 0 too but is no norm.
+        if "norm" in name and p.flatten()[0] == 0:
+            v -= 1
+        p.copy_(v)
+        if is_constant(p):
+            raise RuntimeError(f"{name} is still constant")
+        n += 1
+    return n
 
 
 def main() -> None:
@@ -64,6 +113,7 @@ def main() -> None:
 
     torch.manual_seed(args.seed)
     model = Qwen4MoeForCausalLM(cfg).to(torch.bfloat16).eval()
+    print(f"filled {fill_constants(model, args.seed + 1)} constant tensors")
     n = sum(p.numel() for p in model.parameters())
     print(f"{n / 1e9:.2f}B params")
 
