@@ -63,9 +63,11 @@ lint-fix:
 
 DUMP_LLAMA := build/dump_llama/dump_llama
 
+# note(johnkimec): -ngl 99, since llama.cpp's Metal backend keeps x in fp32 as HF does. its CPU
+# backend rounds x to BF16, which flips the top token on near ties.
 hf-check:
 	CC=clang CXX=clang++ cmake -S reference/dump_llama -B build/dump_llama -DCMAKE_BUILD_TYPE=Release
 	cmake --build build/dump_llama --target dump_llama -j
-	$(DUMP_LLAMA) -m models/tiny/tiny-bf16.gguf -o refs/tiny-bf16 --tokens refs/tiny/tokens.txt -n 16 -ngl 0
+	$(DUMP_LLAMA) -m models/tiny/tiny-bf16.gguf -o refs/tiny-bf16 --tokens refs/tiny/tokens.txt -n 16 -ngl 99
 	$(UV) python reference/dump_hf.py --ref refs/tiny-bf16 -o refs/tiny-hf
 	$(UV) python reference/compare.py refs/tiny-hf refs/tiny-bf16
