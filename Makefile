@@ -4,7 +4,7 @@ PYTHON_DIRS := src tests background
 
 .PHONY: check format-check lint typecheck build format lint-fix \
 	format-check-python format-check-cpp lint-python lint-cpp release clean hf-check tiny-check \
-	router-check real-check long-check
+	router-check real-check long-check batch-check
 
 check: format-check lint typecheck
 
@@ -107,10 +107,28 @@ real-check: release
 	    $(DUMP_LLAMA) -m $(REAL) -o refs/real-$$p -p "$$(cat reference/prompts/$$p.txt)" \
 	      -n 64 -ngl 99 --filter '^$$'; \
 	  fi; \
-	  $(BRINGUP) $(REAL) refs/real-$$p out/real-$$p --generate; \
+	  $(BRINGUP) $(REAL) refs/real-$$p out/real-$$p --generate $(BRINGUP_FLAGS); \
 	done
 
 # The same with one prompt of 1898 tokens, so the caches fill up to 1961 of their 2047 tokens. The
 # engine reads a prompt one token at a time, so this takes about a minute.
 long-check:
 	$(MAKE) real-check PROMPTS=long
+
+# Reading the prompt 32 tokens at a time (--batch) against one at a time. The tiny model's logits
+# after prompts of 288 tokens (9 whole batches) and 300 (12 more tokens on their own) must be within
+# rel 1e-4, then the real model must still give llama.cpp's tokens on all 4 prompts.
+# note(johnkimec): against our own one-token path, since llama.cpp rounds differently in batches.
+batch-check: release
+	@set -e; for n in 288 300; do \
+	  ref=refs/tiny-batch-$$n; out=out/tiny-batch-$$n; \
+	  if [ ! -f $$ref/manifest.json ]; then \
+	    head -n $$n refs/real-long/tokens.txt > out/tokens-$$n.txt; \
+	    $(DUMP_LLAMA) -m $(TINY) -o $$ref --tokens out/tokens-$$n.txt -n 8 -ngl 99 --filter '^$$'; \
+	  fi; \
+	  rm -rf $$out-one $$out; \
+	  $(BRINGUP) $(TINY) $$ref $$out-one --generate; \
+	  $(BRINGUP) $(TINY) $$ref $$out --generate --batch; \
+	  $(UV) python reference/compare_dump.py $$out $$out-one --only '^logits$$'; \
+	done
+	$(MAKE) real-check PROMPTS="$(PROMPTS) long" BRINGUP_FLAGS=--batch

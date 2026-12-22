@@ -214,3 +214,98 @@ kernel void f32_to_f16(device const float* src [[buffer(0)]],
                        uint i [[thread_position_in_grid]]) {
     dst[i] = half(src[i]);
 }
+
+// Same layout as ExpertBatchArgs in tools/bringup.cpp.
+struct ExpertBatchArgs {
+    uint n_in;         // weights per row, a multiple of 256
+    uint n_rows;       // rows of one expert
+    uint x_share;      // choices that share one x, 8 (all of a token's) or 1
+    uint expert_bytes; // bytes of one expert's matrix in the 3D tensor
+};
+
+// note(johnkimec): for loops that send many reads out before the first is needed.
+#define UNROLL _Pragma("clang loop unroll(full)")
+
+constant uint kMaxRun = 8; // as kMaxRun in tools/bringup.cpp
+
+// Weights 32j to 32j + 31 of block b, as fp32.
+static inline void q4k_unpack(device const block_q4_K& b, uint j, thread float4* v) {
+    const float2 sm = float2(scale_min(b.scales, j)) * float2(b.d, b.dmin);
+    device const uint4* q = (device const uint4*)(b.qs + 32 * (j / 2));
+    const uint4 q0 = q[0];
+    const uint4 q1 = q[1];
+    // The low halves of the 32 bytes are sub-block j of an even j, the high halves of an odd one.
+    const uint shift = (j % 2) * 4;
+    UNROLL for (uint k = 0; k < 8; ++k) {
+        const uint word = (k < 4 ? q0[k % 4] : q1[k % 4]) >> shift;
+        v[k] = float4(as_type<uchar4>(word & 0x0F0F0F0Fu)) * sm.x - sm.y;
+    }
+}
+
+// q4k_matvec_id for a batch of tokens. y[c] = W[ids[c]] x[c / x_share] for choice c. expert_order
+// (ffn.metal) sorts the choices by expert. Grid row p takes the run that starts at place p, up to 8
+// choices of one expert, and one SIMD group makes 32 rows for all of them, as matmul in
+// matmul.metal does for 32 tokens.
+// note(johnkimec): a run shorter than 8 costs as much as a full one, since the products are 8x8.
+kernel void q4k_experts_batch(device const char* w        [[buffer(0)]],
+                              device const float4* x      [[buffer(1)]],
+                              device float* y             [[buffer(2)]],
+                              device const uint* ids      [[buffer(3)]],
+                              device const uint* order    [[buffer(4)]],
+                              device const uint* run      [[buffer(5)]],
+                              constant ExpertBatchArgs& a [[buffer(6)]],
+                              uint2 group [[threadgroup_position_in_grid]],
+                              uint lane   [[thread_index_in_simdgroup]]) {
+    constexpr uint kN = 32;           // rows and columns per turn
+    threadgroup float part[kN * kN];  // unpacked weights, column by row
+    threadgroup float4 xs[kMaxRun * kN / 4]; // choice by column
+    const uint n_run = run[group.y];
+    if (n_run == 0) {
+        return;
+    }
+    const uint row0 = group.x * kN;
+    const uint row_blocks = a.n_in / 256;
+    device const block_q4_K* wr =
+        (device const block_q4_K*)(w + ulong(ids[order[group.y]]) * a.expert_bytes) +
+        ulong(row0 + lane) * row_blocks;
+    // A lane fetches 8 numbers of x per turn, a quarter of one choice's 32. Places past the end of
+    // the run repeat its first choice and are not written.
+    const uint place = lane / 4;
+    device const float4* xc =
+        x + (order[group.y + (place < n_run ? place : 0)] / a.x_share * a.n_in) / 4 + lane % 4 * 2;
+
+    simdgroup_float8x8 acc[4];
+    UNROLL for (uint r = 0; r < 4; ++r) {
+        acc[r] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    }
+    for (uint c0 = 0; c0 < a.n_in; c0 += kN) {
+        float4 v[8];
+        q4k_unpack(wr[c0 / 256], c0 / 32 % 8, v);
+        const float4 x0 = xc[c0 / 4];
+        const float4 x1 = xc[c0 / 4 + 1];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (uint i = 0; i < kN; ++i) {
+            part[i * kN + lane] = v[i / 4][i % 4];
+        }
+        xs[lane * 2] = x0;
+        xs[lane * 2 + 1] = x1;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (uint c = 0; c < 4; ++c) {
+            simdgroup_float8x8 xm;
+            simdgroup_load(xm, (threadgroup const float*)xs + c * 8, kN);
+            UNROLL for (uint r = 0; r < 4; ++r) {
+                simdgroup_float8x8 wm;
+                simdgroup_load(wm, part + c * 8 * kN + r * 8, kN);
+                simdgroup_multiply_accumulate(acc[r], xm, wm, acc[r]);
+            }
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    UNROLL for (uint r = 0; r < 4; ++r) {
+        simdgroup_store(acc[r], part + r * 8, kN);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint c = 0; c < n_run; ++c) {
+        y[order[group.y + c] * a.n_rows + row0 + lane] = part[c * kN + lane];
+    }
+}

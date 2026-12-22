@@ -138,14 +138,22 @@ constexpr std::uint32_t kPleTaps = 4;                       // qwen4exp.ple.conv
 constexpr std::uint32_t kPleHist = (kPleTaps - 1) * kPleNgram;
 constexpr float kPleMinAbs = 1e-6F; // clamp under the gate's square root, build_ple
 
+// The prompt is read in batches of this many tokens with --batch, the rest one at a time.
+constexpr std::uint32_t kBatch = 32;
+constexpr std::uint32_t kMaxRun = 8; // choices of one expert taken together, as in q4k_matvec.metal
+// note(johnkimec): so all tokens of a batch have the same number of active cells, and the batch
+// fills whole indexer blocks.
+static_assert(kCellStep % kBatch == 0 && kBatch % kIdxBlock == 0);
+
 constexpr std::size_t kDumpAllLayers = 4; // the tiny model's, dumped if not told otherwise
 
 constexpr std::uint32_t kNormThreads = 256; // per stream, 8 numbers each
 constexpr std::uint32_t kEltThreads = 256;
 constexpr std::uint32_t kSimdGroups = 4; // per matvec threadgroup
 constexpr std::uint32_t kSimdWidth = 32;
-constexpr std::uint32_t kExpertRows = 4; // rows of an expert per set, R in q4k_matvec_id
-constexpr std::uint32_t kAttnChunk = 32; // cells per SIMD group in qsa_attn
+constexpr std::uint32_t kMatmulGroups = 8; // SIMD groups per matmul threadgroup
+constexpr std::uint32_t kExpertRows = 4;   // rows of an expert per set, R in q4k_matvec_id
+constexpr std::uint32_t kAttnChunk = 32;   // cells per SIMD group in qsa_attn
 // Floats one of them leaves for qsa_attn_merge, a head's weighted sum of v, then its max and sum.
 constexpr std::uint32_t kAttnPart = kAttnDim + 4;
 
@@ -297,6 +305,51 @@ struct AttnArgs {
     std::uint32_t head_dim;
     std::uint32_t n_cells;
     float scale;
+};
+
+// Same layout as ConvBatchArgs in deltanet.metal.
+struct ConvBatchArgs {
+    std::uint32_t n_channels;
+    std::uint32_t n_qk;
+    std::uint32_t x_stride;
+};
+
+// Same layout as OutGateBatchArgs in deltanet.metal.
+struct OutGateBatchArgs {
+    std::uint32_t n;
+    std::uint32_t head_dim;
+    std::uint32_t z_stride;
+};
+
+// Same layout as OrderArgs in ffn.metal.
+struct OrderArgs {
+    std::uint32_t n;
+    std::uint32_t max_run;
+};
+
+// Same layout as ExpertBatchArgs in q4k_matvec.metal.
+struct ExpertBatchArgs {
+    std::uint32_t n_in;
+    std::uint32_t n_rows;
+    std::uint32_t x_share;
+    std::uint32_t expert_bytes;
+};
+
+// Same layout as RopeBatchArgs in qsa.metal.
+struct RopeBatchArgs {
+    std::uint32_t n;
+    std::uint32_t head_dim;
+    std::uint32_t n_rot;
+    float freq_base;
+    std::uint32_t pos;
+    std::uint32_t pos_step;
+};
+
+// Same layout as IndexerBatchArgs in qsa.metal.
+struct IndexerBatchArgs {
+    std::uint32_t dim;
+    std::uint32_t block;
+    std::uint32_t pos;
 };
 
 // The constants of the PLE n-gram hash, from the GGUF's qwen4exp.ple keys. Head h owns vocab[h]
@@ -476,6 +529,30 @@ struct Pipelines {
     MTL::ComputePipelineState *qsa_attn_merge;
     MTL::ComputePipelineState *attn_gate;
     MTL::ComputePipelineState *matvec_r8;
+    // For batches of the prompt.
+    MTL::ComputePipelineState *matmul_q8_0;
+    MTL::ComputePipelineState *matmul_bf16;
+    MTL::ComputePipelineState *matmul_f32;
+    MTL::ComputePipelineState *embed_batch;
+    MTL::ComputePipelineState *hc_low_batch;
+    MTL::ComputePipelineState *hc_mix_batch;
+    MTL::ComputePipelineState *hc_post_batch;
+    MTL::ComputePipelineState *gdn_gates_batch;
+    MTL::ComputePipelineState *gdn_conv_batch;
+    MTL::ComputePipelineState *gdn_recurrent_batch;
+    MTL::ComputePipelineState *gdn_out_gate_batch;
+    MTL::ComputePipelineState *shexp_gate_batch;
+    MTL::ComputePipelineState *moe_router_batch;
+    MTL::ComputePipelineState *expert_order;
+    MTL::ComputePipelineState *experts_batch;
+    MTL::ComputePipelineState *moe_combine_batch;
+    MTL::ComputePipelineState *ple_gate_batch;
+    MTL::ComputePipelineState *ple_conv_batch;
+    MTL::ComputePipelineState *rope_batch;
+    MTL::ComputePipelineState *indexer_store_batch;
+    MTL::ComputePipelineState *indexer_pool_batch;
+    MTL::ComputePipelineState *indexer_store_pool_batch;
+    MTL::ComputePipelineState *qsa_attn_batch;
 };
 
 // build_hc_mix: the 4 residual streams in, the block's input (mixed) and the inject weights out.
@@ -1469,6 +1546,529 @@ void encode_ple(Encoder &enc, const Pipelines &p, const Weights &weights, const 
     dispatch_elementwise(enc, kHc);
 }
 
+// The activations of a batch, 32 tokens one after the other. Every layer uses the same ones. The
+// states and caches stay in the layers' own buffers.
+struct BatchBuffers {
+    MTL::Buffer *tokens;   // uint32 token ids
+    MTL::Buffer *ple_rows; // uint32, 16 per token
+    MTL::Buffer *streams;  // a layer's input and output
+    MTL::Buffer *combined; // the streams after the attention block
+    MTL::Buffer *normed;   // hc_norm
+    MTL::Buffer *low;      // 260 per token, lo then the inject weights
+    MTL::Buffer *lo;       // silu(lo)
+    MTL::Buffer *gate;     // hc_gate
+    MTL::Buffer *mixed;    // hc_mixed, a block's input
+    MTL::Buffer *block_out;
+    // DeltaNet
+    MTL::Buffer *qkvz;
+    MTL::Buffer *ba;
+    MTL::Buffer *beta;
+    MTL::Buffer *gdn_gate;
+    MTL::Buffer *qk; // after the conv, then scaled to unit length
+    MTL::Buffer *v;
+    MTL::Buffer *gdn_out;
+    MTL::Buffer *final_out;
+    // QSA
+    MTL::Buffer *q_full;
+    MTL::Buffer *q;
+    MTL::Buffer *q_gate;
+    MTL::Buffer *q_rope;
+    MTL::Buffer *k;
+    MTL::Buffer *k_rope;
+    MTL::Buffer *kv_v;
+    MTL::Buffer *idx_raw;
+    MTL::Buffer *idx_pool;
+    MTL::Buffer *idx_rope;
+    MTL::Buffer *attn_parts;
+    MTL::Buffer *pregate;
+    MTL::Buffer *gate_sig;
+    MTL::Buffer *gated;
+    // FFN
+    MTL::Buffer *sh_gate;
+    MTL::Buffer *sh_up;
+    MTL::Buffer *sh_swiglu;
+    MTL::Buffer *sh_out;
+    MTL::Buffer *sh_inp;
+    MTL::Buffer *sh_gated;
+    MTL::Buffer *router_logits;
+    MTL::Buffer *router_probs;
+    MTL::Buffer *expert_ids;
+    MTL::Buffer *expert_w;
+    MTL::Buffer *order; // the 256 expert choices in order of expert
+    MTL::Buffer *run;   // the runs of equal experts in it
+    MTL::Buffer *exp_gate;
+    MTL::Buffer *exp_up;
+    MTL::Buffer *exp_swiglu;
+    MTL::Buffer *exp_down;
+    MTL::Buffer *ffn_out;
+    // PLE
+    MTL::Buffer *ple_embd;
+    MTL::Buffer *ple_key;
+    MTL::Buffer *ple_value;
+    MTL::Buffer *ple_query;
+    MTL::Buffer *ple_gated;
+    MTL::Buffer *ple_conv_in;
+    MTL::Buffer *ple_streams; // the streams with PLE added
+};
+
+BatchBuffers batch_buffers(const NewFloats &floats, std::uint32_t n_experts) {
+    const auto batch = [&](std::uint32_t n) { return floats(kBatch * n); };
+    constexpr std::uint32_t kBlocks = kBatch / kIdxBlock;
+    return BatchBuffers{
+        .tokens = batch(1),
+        .ple_rows = batch(kPleHeads),
+        .streams = batch(kHc),
+        .combined = batch(kHc),
+        .normed = batch(kHc),
+        .low = batch(kLowRank + kStreams),
+        .lo = batch(kLowRank),
+        .gate = batch(kHc),
+        .mixed = batch(kEmbd),
+        .block_out = batch(kEmbd),
+        .qkvz = batch(kQkvz),
+        .ba = batch(kBetaAlpha),
+        .beta = batch(kVHeads),
+        .gdn_gate = batch(kVHeads),
+        .qk = batch(kQk),
+        .v = batch(kInner),
+        .gdn_out = batch(kInner),
+        .final_out = batch(kInner),
+        .q_full = batch(kQFull),
+        .q = batch(kAttnOut),
+        .q_gate = batch(kAttnOut),
+        .q_rope = batch(kAttnOut),
+        .k = batch(kKv),
+        .k_rope = batch(kKv),
+        .kv_v = batch(kKv),
+        .idx_raw = batch(kIdxDim),
+        .idx_pool = floats(kBlocks * kIdxDim),
+        .idx_rope = floats(kBlocks * kIdxDim),
+        .attn_parts = batch(kQHeads * (kCells / kAttnChunk) * kAttnPart),
+        .pregate = batch(kAttnOut),
+        .gate_sig = batch(kAttnOut),
+        .gated = batch(kAttnOut),
+        .sh_gate = batch(kShexpFf),
+        .sh_up = batch(kShexpFf),
+        .sh_swiglu = batch(kShexpFf),
+        .sh_out = batch(kEmbd),
+        .sh_inp = batch(1),
+        .sh_gated = batch(kEmbd),
+        .router_logits = batch(n_experts),
+        .router_probs = batch(n_experts),
+        .expert_ids = batch(kExpertsUsed),
+        .expert_w = batch((2 * kExpertsUsed) + 2),
+        .order = batch(kExpertsUsed),
+        .run = batch(kExpertsUsed),
+        .exp_gate = batch(kExpertsUsed * kExpertFf),
+        .exp_up = batch(kExpertsUsed * kExpertFf),
+        .exp_swiglu = batch(kExpertsUsed * kExpertFf),
+        .exp_down = batch(kExpertsUsed * kEmbd),
+        .ffn_out = batch(kEmbd),
+        .ple_embd = batch(kPleEmbd),
+        .ple_key = batch(kHc),
+        .ple_value = batch(kEmbd),
+        .ple_query = batch(kHc),
+        .ple_gated = batch(kHc),
+        .ple_conv_in = batch(kHc),
+        .ple_streams = batch(kHc),
+    };
+}
+
+// Records a batch, positions pos to pos + 31. The same steps as the one-token functions above, in
+// the same order, on 32 tokens each. Only what a batch has to do in order is written differently,
+// the recurrence and the two convs, and the kernels do that.
+class BatchEncoder {
+  public:
+    BatchEncoder(Encoder &enc, const Pipelines &p, const Weights &weights, const BatchBuffers &b,
+                 const QsaStep &first)
+        : enc_(enc), p_(p), weights_(weights), b_(b), t_(first) {}
+
+    // Token ids to the 4 equal streams of each token.
+    void embed(const Tensor &table) {
+        const EmbedArgs args{kEmbd, kStreams};
+        enc_.group("rest");
+        enc_.setComputePipelineState(p_.embed_batch);
+        weights_.bind(enc_, table, 0);
+        enc_.setBuffer(b_.tokens, 0, 1);
+        enc_.setBuffer(b_.streams, 0, 2);
+        enc_.setBytes(&args, sizeof(args), 3);
+        dispatch_elementwise(enc_, kBatch * kEmbd);
+    }
+
+    // One layer, from b.streams to b.streams.
+    void layer(const Layer &layer) {
+        if (const auto *deltanet = std::get_if<DeltaNetLayer>(&layer)) {
+            attn_blend(deltanet->w);
+            deltanet_block(deltanet->dw, deltanet->db);
+            end(deltanet->w);
+            return;
+        }
+        const auto &qsa = std::get<QsaLayer>(layer);
+        attn_blend(qsa.w);
+        qsa_block(qsa.qw, qsa.qb);
+        end(qsa.w);
+    }
+
+    // PLE before layer 1. Leaves the streams in b.ple_streams, which layer 1 reads.
+    void ple(const Ple &e) {
+        const PleLookupArgs lookup_args{kPleHeadDim};
+        const PleGateArgs gate_args{kEmbd, 1.0F / std::sqrt(static_cast<float>(kEmbd)), kPleMinAbs};
+        const PleConvArgs conv_args{kHc};
+        enc_.group("rest");
+        enc_.setComputePipelineState(p_.ple_lookup);
+        weights_.bind(enc_, e.table, 0);
+        enc_.setBuffer(b_.ple_rows, 0, 1);
+        enc_.setBuffer(b_.ple_embd, 0, 2);
+        enc_.setBytes(&lookup_args, sizeof(lookup_args), 3);
+        dispatch_elementwise(enc_, kBatch * kPleEmbd);
+
+        matmul(e.key_w, b_.ple_embd, b_.ple_key);
+        matmul(e.value_w, b_.ple_embd, b_.ple_value);
+        norm_mul(e.norm_key_w, b_.ple_key, b_.ple_key, kStreams, kEmbd);
+        norm_mul(e.norm_query_w, streams_, b_.ple_query, kStreams, kEmbd);
+        enc_.setComputePipelineState(p_.ple_gate_batch);
+        enc_.setBuffer(b_.ple_key, 0, 0);
+        enc_.setBuffer(b_.ple_query, 0, 1);
+        enc_.setBuffer(b_.ple_value, 0, 2);
+        enc_.setBuffer(b_.ple_gated, 0, 3);
+        enc_.setBytes(&gate_args, sizeof(gate_args), 4);
+        enc_.dispatchThreadgroups(MTL::Size(NS::UInteger{kBatch} * kStreams, 1, 1),
+                                  MTL::Size(kNormThreads, 1, 1));
+
+        norm_mul(e.norm_conv_w, b_.ple_gated, b_.ple_conv_in, kStreams, kEmbd);
+        enc_.setComputePipelineState(p_.ple_conv_batch);
+        enc_.setBuffer(b_.ple_conv_in, 0, 0);
+        weights_.bind(enc_, e.conv_w, 1);
+        enc_.setBuffer(e.hist, 0, 2);
+        enc_.setBuffer(streams_, 0, 3);
+        enc_.setBuffer(b_.ple_gated, 0, 4);
+        enc_.setBuffer(b_.ple_streams, 0, 5);
+        enc_.setBytes(&conv_args, sizeof(conv_args), 6);
+        dispatch_elementwise(enc_, kHc);
+        streams_ = b_.ple_streams;
+    }
+
+  private:
+    // Y = X W^T for all 32 tokens, W any Q8_0, BF16 or F32 matrix.
+    void matmul(const Tensor &w, MTL::Buffer *x, MTL::Buffer *y) {
+        using qwen4::gguf::Type;
+        const MatvecArgs args{static_cast<std::uint32_t>(w.ne[0]),
+                              static_cast<std::uint32_t>(w.ne[1])};
+        enc_.setComputePipelineState(w.type == Type::Q8_0   ? p_.matmul_q8_0
+                                     : w.type == Type::BF16 ? p_.matmul_bf16
+                                                            : p_.matmul_f32);
+        weights_.bind(enc_, w, 0);
+        enc_.setBuffer(x, 0, 1);
+        enc_.setBuffer(y, 0, 2);
+        enc_.setBytes(&args, sizeof(args), 3);
+        enc_.dispatchThreadgroups(MTL::Size((args.n_rows + kSimdWidth - 1) / kSimdWidth, 1, 1),
+                                  MTL::Size(NS::UInteger{kMatmulGroups} * kSimdWidth, 1, 1));
+    }
+
+    // RMS norm of each group of dim numbers, n_groups in all.
+    void norm(MTL::Buffer *x, MTL::Buffer *y, std::uint32_t n_groups, std::uint32_t dim,
+              float eps) {
+        const NormArgs args{dim, eps};
+        enc_.setComputePipelineState(p_.rms_norm);
+        enc_.setBuffer(x, 0, 0);
+        enc_.setBuffer(y, 0, 1);
+        enc_.setBytes(&args, sizeof(args), 2);
+        enc_.dispatchThreadgroups(MTL::Size(n_groups, 1, 1),
+                                  MTL::Size(std::min(dim, kNormThreads), 1, 1));
+    }
+
+    // The same for n_groups groups per row, then times w, which repeats for every row (and every
+    // group, if it is only dim long).
+    void norm_mul(const Tensor &w, MTL::Buffer *x, MTL::Buffer *y, std::uint32_t n_groups,
+                  std::uint32_t dim, std::uint32_t n_rows = kBatch) {
+        norm(x, y, n_rows * n_groups, dim, t_.eps);
+        const MulHeadArgs args{n_rows * n_groups * dim, static_cast<std::uint32_t>(w.ne[0])};
+        enc_.setComputePipelineState(p_.mul_head);
+        enc_.setBuffer(y, 0, 0);
+        weights_.bind(enc_, w, 1);
+        enc_.setBuffer(y, 0, 2);
+        enc_.setBytes(&args, sizeof(args), 3);
+        dispatch_elementwise(enc_, args.n);
+    }
+
+    // The first 64 numbers of each head turned to the row's position. The n_rows rows are spread
+    // evenly over the batch, one per token or one per indexer block.
+    void rope(MTL::Buffer *x, MTL::Buffer *y, std::uint32_t n, std::uint32_t dim,
+              std::uint32_t n_rows) {
+        const RopeBatchArgs args{n, dim, kRopeDims, t_.freq_base, t_.pos, kBatch / n_rows};
+        enc_.setComputePipelineState(p_.rope_batch);
+        enc_.setBuffer(x, 0, 0);
+        enc_.setBuffer(y, 0, 1);
+        enc_.setBytes(&args, sizeof(args), 2);
+        dispatch_elementwise(enc_, n_rows * n);
+    }
+
+    // build_hc_mix, encode_hc_mix for one token. Reads in, leaves b.mixed and b.low.
+    void mix(const HcMixWeights &w, MTL::Buffer *in) {
+        const HcMixArgs args{kEmbd, kStreams, kLowRank, kLowRank + kStreams, t_.eps};
+        enc_.group("blends");
+        norm_mul(w.gamma, in, b_.normed, kStreams, kEmbd);
+        matmul(w.down_inject, b_.normed, b_.low);
+        enc_.setComputePipelineState(p_.hc_low_batch);
+        enc_.setBuffer(b_.low, 0, 0);
+        enc_.setBuffer(b_.lo, 0, 1);
+        enc_.setBytes(&args, sizeof(args), 2);
+        dispatch_elementwise(enc_, kBatch * args.n_down);
+        matmul(w.up, b_.lo, b_.gate);
+        enc_.setComputePipelineState(p_.hc_mix_batch);
+        enc_.setBuffer(b_.gate, 0, 0);
+        enc_.setBuffer(b_.normed, 0, 1);
+        enc_.setBuffer(b_.mixed, 0, 2);
+        enc_.setBytes(&args, sizeof(args), 3);
+        dispatch_elementwise(enc_, kBatch * kEmbd);
+    }
+
+    // hc_combine, a block's output added into each stream.
+    void post(MTL::Buffer *residual, MTL::Buffer *block, MTL::Buffer *out) {
+        const HcMixArgs args{kEmbd, kStreams, kLowRank, kLowRank + kStreams, t_.eps};
+        enc_.group("blends");
+        enc_.setComputePipelineState(p_.hc_post_batch);
+        enc_.setBuffer(residual, 0, 0);
+        enc_.setBuffer(block, 0, 1);
+        enc_.setBuffer(b_.low, 0, 2);
+        enc_.setBuffer(out, 0, 3);
+        enc_.setBytes(&args, sizeof(args), 4);
+        dispatch_elementwise(enc_, kBatch * kHc);
+    }
+
+    void attn_blend(const LayerWeights &w) {
+        mix({weights_, *w.attn_gamma, *w.attn_down_inject, *w.attn_up}, streams_);
+    }
+
+    // encode_deltanet, from b.mixed to b.block_out.
+    void deltanet_block(const DeltaNetWeights &w, const DeltaNetBuffers &state) {
+        const float scale = 1.0F / std::sqrt(static_cast<float>(kHeadDim));
+        const GateArgs gate_args{kVHeads};
+        const ConvBatchArgs conv_args{kQkv, kQk, kQkvz};
+        const EltArgs l2_scale_args{kBatch * kQk, scale};
+        const RecurrentArgs recurrent_args{kVHeads, kKHeads, scale};
+        const OutGateBatchArgs out_gate_args{kInner, kHeadDim, kQkvz};
+
+        enc_.group("DeltaNet projections");
+        matmul(*w.qkvz, b_.mixed, b_.qkvz);
+        matmul(*w.beta_alpha, b_.mixed, b_.ba);
+
+        enc_.group("recurrence");
+        enc_.setComputePipelineState(p_.gdn_gates_batch);
+        enc_.setBuffer(b_.ba, 0, 0);
+        weights_.bind(enc_, *w.dt, 1);
+        weights_.bind(enc_, *w.a, 2);
+        enc_.setBuffer(b_.beta, 0, 3);
+        enc_.setBuffer(b_.gdn_gate, 0, 4);
+        enc_.setBytes(&gate_args, sizeof(gate_args), 5);
+        dispatch_elementwise(enc_, kBatch * kVHeads);
+
+        enc_.setComputePipelineState(p_.gdn_conv_batch);
+        enc_.setBuffer(b_.qkvz, 0, 0);
+        weights_.bind(enc_, *w.conv, 1);
+        enc_.setBuffer(state.conv_state, 0, 2);
+        enc_.setBuffer(b_.qk, 0, 3);
+        enc_.setBuffer(b_.v, 0, 4);
+        enc_.setBytes(&conv_args, sizeof(conv_args), 5);
+        dispatch_elementwise(enc_, kQkv);
+
+        // Each q and k head scaled to unit length, as in encode_deltanet.
+        norm(b_.qk, b_.qk, kBatch * kQk / kHeadDim, kHeadDim,
+             t_.eps / static_cast<float>(kHeadDim));
+        enc_.setComputePipelineState(p_.scale);
+        enc_.setBuffer(b_.qk, 0, 0);
+        enc_.setBuffer(b_.qk, 0, 1);
+        enc_.setBytes(&l2_scale_args, sizeof(l2_scale_args), 2);
+        dispatch_elementwise(enc_, l2_scale_args.n);
+
+        enc_.setComputePipelineState(p_.gdn_recurrent_batch);
+        enc_.setBuffer(b_.qk, 0, 0);
+        enc_.setBuffer(b_.v, 0, 1);
+        enc_.setBuffer(b_.gdn_gate, 0, 2);
+        enc_.setBuffer(b_.beta, 0, 3);
+        enc_.setBuffer(state.gdn_state, 0, 4);
+        enc_.setBuffer(b_.gdn_out, 0, 5);
+        enc_.setBytes(&recurrent_args, sizeof(recurrent_args), 6);
+        enc_.dispatchThreadgroups(MTL::Size(kInner / kSimdGroups, 1, 1),
+                                  MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
+
+        norm(b_.gdn_out, b_.gdn_out, kBatch * kVHeads, kHeadDim, t_.eps);
+        enc_.setComputePipelineState(p_.gdn_out_gate_batch);
+        enc_.setBuffer(b_.gdn_out, 0, 0);
+        weights_.bind(enc_, *w.ssm_norm, 1);
+        enc_.setBuffer(b_.qkvz, std::size_t{kQkv} * sizeof(float), 2);
+        enc_.setBuffer(b_.final_out, 0, 3);
+        enc_.setBytes(&out_gate_args, sizeof(out_gate_args), 4);
+        dispatch_elementwise(enc_, kBatch * kInner);
+
+        enc_.group("DeltaNet projections");
+        matmul(*w.ssm_out, b_.final_out, b_.block_out);
+    }
+
+    // Only the indexer's cache, see qsa_attn_batch. The keys are encode_indexer's.
+    void indexer_keys(const QsaWeights &w, const QsaBuffers &cache) {
+        constexpr std::uint32_t kBlocks = kBatch / kIdxBlock;
+        const IndexerBatchArgs args{kIdxDim, kIdxBlock, t_.pos};
+        const auto run = [&](MTL::ComputePipelineState *pso, MTL::Buffer *from, MTL::Buffer *to,
+                             std::uint32_t n) {
+            enc_.setComputePipelineState(pso);
+            enc_.setBuffer(from, 0, 0);
+            enc_.setBuffer(to, 0, 1);
+            enc_.setBytes(&args, sizeof(args), 2);
+            dispatch_elementwise(enc_, n);
+        };
+        matmul(*w.idx_k, b_.mixed, b_.idx_raw);
+        run(p_.indexer_store_batch, b_.idx_raw, cache.idx_cache, kBatch * kIdxDim);
+        run(p_.indexer_pool_batch, cache.idx_cache, b_.idx_pool, kBlocks * kIdxDim);
+        norm_mul(*w.idx_k_norm, b_.idx_pool, b_.idx_pool, 1, kIdxDim, kBlocks);
+        rope(b_.idx_pool, b_.idx_rope, kIdxDim, kIdxDim, kBlocks);
+        run(p_.indexer_store_pool_batch, b_.idx_rope, cache.idx_cache, kBlocks * kIdxDim);
+    }
+
+    // encode_qsa, from b.mixed to b.block_out.
+    void qsa_block(const QsaWeights &w, const QsaBuffers &cache) {
+        enc_.group("attention");
+        indexer_keys(w, cache);
+
+        matmul(*w.q, b_.mixed, b_.q_full);
+        matmul(*w.k, b_.mixed, b_.k);
+        matmul(*w.v, b_.mixed, b_.kv_v);
+        const SplitArgs split_args{kBatch * kQHeads, kAttnDim};
+        enc_.setComputePipelineState(p_.split_q_gate);
+        enc_.setBuffer(b_.q_full, 0, 0);
+        enc_.setBuffer(b_.q, 0, 1);
+        enc_.setBuffer(b_.q_gate, 0, 2);
+        enc_.setBytes(&split_args, sizeof(split_args), 3);
+        dispatch_elementwise(enc_, kBatch * kAttnOut);
+        norm_mul(*w.q_norm, b_.q, b_.q, kQHeads, kAttnDim);
+        norm_mul(*w.k_norm, b_.k, b_.k, kKvHeads, kAttnDim);
+        rope(b_.q, b_.q_rope, kAttnOut, kAttnDim, kBatch);
+        rope(b_.k, b_.k_rope, kKv, kAttnDim, kBatch);
+
+        // All 32 rows of the caches first, then all 32 queries.
+        encode_store(enc_, p_, b_.k_rope, cache.k_cache, t_.pos * kKv, kBatch * kKv);
+        encode_store(enc_, p_, b_.kv_v, cache.v_cache, t_.pos * kKv, kBatch * kKv);
+        const std::uint32_t n_cells = active_cells(t_.pos + kBatch);
+        const AttnArgs attn_args{kQHeads, kKvHeads, kAttnDim, n_cells,
+                                 1.0F / std::sqrt(static_cast<float>(kAttnDim))};
+        enc_.setComputePipelineState(p_.qsa_attn_batch);
+        enc_.setBuffer(b_.q_rope, 0, 0);
+        enc_.setBuffer(cache.k_cache, 0, 1);
+        enc_.setBuffer(cache.v_cache, 0, 2);
+        enc_.setBuffer(b_.attn_parts, 0, 3);
+        enc_.setBytes(&attn_args, sizeof(attn_args), 4);
+        enc_.setBytes(&t_.pos, sizeof(t_.pos), 5);
+        enc_.dispatchThreadgroups(
+            MTL::Size(n_cells / kAttnChunk / kSimdGroups, NS::UInteger{kBatch} * kQHeads, 1),
+            MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
+        enc_.setComputePipelineState(p_.qsa_attn_merge);
+        enc_.setBuffer(b_.attn_parts, 0, 0);
+        enc_.setBuffer(b_.pregate, 0, 1);
+        enc_.setBytes(&attn_args, sizeof(attn_args), 2);
+        enc_.dispatchThreadgroups(MTL::Size(NS::UInteger{kBatch} * kQHeads, 1, 1),
+                                  MTL::Size(kSimdWidth, 1, 1));
+
+        enc_.setComputePipelineState(p_.attn_gate);
+        enc_.setBuffer(b_.pregate, 0, 0);
+        enc_.setBuffer(b_.q_gate, 0, 1);
+        enc_.setBuffer(b_.gate_sig, 0, 2);
+        enc_.setBuffer(b_.gated, 0, 3);
+        dispatch_elementwise(enc_, kBatch * kAttnOut);
+        matmul(*w.out, b_.gated, b_.block_out);
+    }
+
+    void swiglu(MTL::Buffer *gate, MTL::Buffer *up, MTL::Buffer *y, std::uint32_t n) {
+        const EltArgs args{n, 0.0F};
+        enc_.setComputePipelineState(p_.swiglu);
+        enc_.setBuffer(gate, 0, 0);
+        enc_.setBuffer(up, 0, 1);
+        enc_.setBuffer(y, 0, 2);
+        enc_.setBytes(&args, sizeof(args), 3);
+        dispatch_elementwise(enc_, n);
+    }
+
+    // encode_experts for the 256 choices. x_share choices in a row read the same x.
+    void experts(const Tensor &w, MTL::Buffer *x, MTL::Buffer *y, std::uint32_t x_share) {
+        const ExpertBatchArgs args{static_cast<std::uint32_t>(w.ne[0]),
+                                   static_cast<std::uint32_t>(w.ne[1]), x_share,
+                                   static_cast<std::uint32_t>(w.nbytes / w.ne[2])};
+        enc_.setComputePipelineState(p_.experts_batch);
+        weights_.bind(enc_, w, 0);
+        enc_.setBuffer(x, 0, 1);
+        enc_.setBuffer(y, 0, 2);
+        enc_.setBuffer(b_.expert_ids, 0, 3);
+        enc_.setBuffer(b_.order, 0, 4);
+        enc_.setBuffer(b_.run, 0, 5);
+        enc_.setBytes(&args, sizeof(args), 6);
+        enc_.dispatchThreadgroups(
+            MTL::Size(args.n_rows / kSimdWidth, NS::UInteger{kBatch} * kExpertsUsed, 1),
+            MTL::Size(kSimdWidth, 1, 1));
+    }
+
+    // encode_layer_end.
+    void end(const LayerWeights &w) {
+        const auto n_experts = static_cast<std::uint32_t>(w.router->ne[1]);
+        const RouterArgs router_args{n_experts, kExpertsUsed, kMinWeightSum};
+        const OrderArgs order_args{kBatch * kExpertsUsed, kMaxRun};
+        const EltArgs shexp_args{kEmbd, 0.0F};
+        const CombineArgs combine_args{kEmbd, kExpertsUsed};
+        post(streams_, b_.block_out, b_.combined);
+        mix({weights_, *w.ffn_gamma, *w.ffn_down_inject, *w.ffn_up}, b_.combined);
+
+        enc_.group("shared expert");
+        matmul(*w.shexp_gate, b_.mixed, b_.sh_gate);
+        matmul(*w.shexp_up, b_.mixed, b_.sh_up);
+        swiglu(b_.sh_gate, b_.sh_up, b_.sh_swiglu, kBatch * kShexpFf);
+        matmul(*w.shexp_down, b_.sh_swiglu, b_.sh_out);
+        matmul(*w.shexp_inp, b_.mixed, b_.sh_inp);
+        enc_.setComputePipelineState(p_.shexp_gate_batch);
+        enc_.setBuffer(b_.sh_out, 0, 0);
+        enc_.setBuffer(b_.sh_inp, 0, 1);
+        enc_.setBuffer(b_.sh_gated, 0, 2);
+        enc_.setBytes(&shexp_args, sizeof(shexp_args), 3);
+        dispatch_elementwise(enc_, kBatch * kEmbd);
+
+        enc_.group("router");
+        matmul(*w.router, b_.mixed, b_.router_logits);
+        enc_.setComputePipelineState(p_.moe_router_batch);
+        enc_.setBuffer(b_.router_logits, 0, 0);
+        enc_.setBuffer(b_.router_probs, 0, 1);
+        enc_.setBuffer(b_.expert_ids, 0, 2);
+        enc_.setBuffer(b_.expert_w, 0, 3);
+        enc_.setBytes(&router_args, sizeof(router_args), 4);
+        enc_.dispatchThreadgroups(MTL::Size(kBatch, 1, 1), MTL::Size(kSimdWidth, 1, 1));
+        enc_.setComputePipelineState(p_.expert_order);
+        enc_.setBuffer(b_.expert_ids, 0, 0);
+        enc_.setBuffer(b_.order, 0, 1);
+        enc_.setBuffer(b_.run, 0, 2);
+        enc_.setBytes(&order_args, sizeof(order_args), 3);
+        dispatch_elementwise(enc_, order_args.n);
+
+        enc_.group("experts");
+        experts(*w.exp_gate, b_.mixed, b_.exp_gate, kExpertsUsed);
+        experts(*w.exp_up, b_.mixed, b_.exp_up, kExpertsUsed);
+        swiglu(b_.exp_gate, b_.exp_up, b_.exp_swiglu, kBatch * kExpertsUsed * kExpertFf);
+        experts(*w.exp_down, b_.exp_swiglu, b_.exp_down, 1);
+        enc_.setComputePipelineState(p_.moe_combine_batch);
+        enc_.setBuffer(b_.exp_down, 0, 0);
+        enc_.setBuffer(b_.expert_w, 0, 1);
+        enc_.setBuffer(b_.sh_gated, 0, 2);
+        enc_.setBuffer(b_.ffn_out, 0, 3);
+        enc_.setBytes(&combine_args, sizeof(combine_args), 4);
+        dispatch_elementwise(enc_, kBatch * kEmbd);
+
+        post(b_.combined, b_.ffn_out, b_.streams);
+        streams_ = b_.streams;
+    }
+
+    Encoder &enc_;
+    const Pipelines &p_;
+    const Weights &weights_;
+    const BatchBuffers &b_;
+    QsaStep t_;                         // pos is the first token's
+    MTL::Buffer *streams_ = b_.streams; // what the next layer reads
+};
+
 // Writes the tensors after a layer's block, hc_combine to l_last (27 of them).
 void dump_layer_end(qwen4::Dump &dump, int n, const LayerWeights &w, const LayerBuffers &b) {
     const auto n_experts = static_cast<std::int64_t>(w.router->ne[1]);
@@ -1772,6 +2372,7 @@ struct Options {
     std::filesystem::path out;
     bool generate = false;
     bool ref_f16_inputs = false;
+    bool batch = false; // read the prompt 32 tokens at a time
     bool profile = false;
     bool profile_kernels = false;
     std::optional<std::vector<std::uint32_t>> dump_layers; // empty for no dumps
@@ -1809,6 +2410,8 @@ std::optional<Options> parse_options(std::span<char *const> args) {
     for (const std::string_view a : args.subspan(1)) {
         if (a == "--generate") {
             o.generate = true;
+        } else if (a == "--batch") {
+            o.batch = true;
         } else if (a == "--profile" || a == "--profile=kernels") {
             o.profile = true;
             o.profile_kernels = a != "--profile";
@@ -1826,7 +2429,7 @@ std::optional<Options> parse_options(std::span<char *const> args) {
         }
     }
     // note(johnkimec): not both. the reference's values only fit the reference's own tokens.
-    if (paths.size() != 3 || (o.generate && o.ref_f16_inputs)) {
+    if (paths.size() != 3 || ((o.generate || o.batch) && o.ref_f16_inputs)) {
         return std::nullopt;
     }
     o.model = paths[0];
@@ -1839,10 +2442,9 @@ int run_bringup(int argc, char **argv) {
     const std::optional<Options> opts =
         parse_options(std::span(argv, static_cast<std::size_t>(argc)));
     if (!opts) {
-        std::fprintf(
-            stderr,
-            "usage: bringup model.gguf refs_dir out_dir"
-            " [--generate | --ref-f16-inputs] [--dump-layers=0,3 | none] [--profile[=kernels]]\n");
+        std::fprintf(stderr, "usage: bringup model.gguf refs_dir out_dir"
+                             " [--batch] [--generate | --ref-f16-inputs] [--dump-layers=0,3 | none]"
+                             " [--profile[=kernels]]\n");
         return 2;
     }
     const bool generate = opts->generate;
@@ -1955,6 +2557,29 @@ int run_bringup(int argc, char **argv) {
         .qsa_attn_merge = load("qsa.metal", "qsa_attn_merge"),
         .attn_gate = load("qsa.metal", "attn_gate"),
         .matvec_r8 = load("q8_0_matvec.metal", "q8_0_matvec_r8"),
+        .matmul_q8_0 = load("matmul.metal", "matmul_q8_0"),
+        .matmul_bf16 = load("matmul.metal", "matmul_bf16"),
+        .matmul_f32 = load("matmul.metal", "matmul_f32"),
+        .embed_batch = load("embed.metal", "embed_batch"),
+        .hc_low_batch = load("hc.metal", "hc_low_batch"),
+        .hc_mix_batch = load("hc.metal", "hc_mix_batch"),
+        .hc_post_batch = load("hc.metal", "hc_post_batch"),
+        .gdn_gates_batch = load("deltanet.metal", "gdn_gates_batch"),
+        .gdn_conv_batch = load("deltanet.metal", "gdn_conv_batch"),
+        .gdn_recurrent_batch = load("deltanet.metal", "gdn_recurrent_batch"),
+        .gdn_out_gate_batch = load("deltanet.metal", "gdn_out_gate_batch"),
+        .shexp_gate_batch = load("ffn.metal", "shexp_gate_batch"),
+        .moe_router_batch = load("ffn.metal", "moe_router_batch"),
+        .expert_order = load("ffn.metal", "expert_order"),
+        .experts_batch = load("q4k_matvec.metal", "q4k_experts_batch"),
+        .moe_combine_batch = load("ffn.metal", "moe_combine_batch"),
+        .ple_gate_batch = load("ple.metal", "ple_gate_batch"),
+        .ple_conv_batch = load("ple.metal", "ple_conv_batch"),
+        .rope_batch = load("qsa.metal", "rope_batch"),
+        .indexer_store_batch = load("qsa.metal", "indexer_store_batch"),
+        .indexer_pool_batch = load("qsa.metal", "indexer_pool_batch"),
+        .indexer_store_pool_batch = load("qsa.metal", "indexer_store_pool_batch"),
+        .qsa_attn_batch = load("qsa.metal", "qsa_attn_batch"),
     };
     if (std::ranges::find(pipelines, nullptr) != pipelines.end()) {
         return 1;
@@ -1990,6 +2615,10 @@ int run_bringup(int argc, char **argv) {
     }
     const HcMixBuffers head_mix = mix_buffers(floats); // norm, hc_norm, hc_gate, result_norm
     MTL::Buffer *logits = floats(static_cast<std::uint32_t>(vocab));
+    std::optional<BatchBuffers> batch;
+    if (opts->batch) {
+        batch = batch_buffers(floats, config.n_experts);
+    }
     if (std::ranges::find(buffers, nullptr) != buffers.end()) {
         return qwen4::die("buffer allocation failed");
     }
@@ -2006,6 +2635,14 @@ int run_bringup(int argc, char **argv) {
                                       std::uint32_t pos) {
         encode_layer(enc, p, weights, layer, in,
                      {.eps = eps, .freq_base = config.freq_base, .pos = pos});
+    };
+    // The output norm is a blend without inject rows. Then the LM head, a vocab-long matvec. Both
+    // read last_streams.
+    const auto encode_head = [&](Encoder &enc) {
+        encode_hc_mix(enc, p, head_mix_w, last_streams, head_mix, eps);
+        enc.group("LM head");
+        encode_matvec<8>(enc, p.matvec_r8, weights, output_w, head_mix.mixed, logits, kEmbd,
+                         static_cast<std::uint32_t>(vocab));
     };
     const auto encode = [&](Encoder &enc) {
         enc.group("rest");
@@ -2037,12 +2674,7 @@ int run_bringup(int argc, char **argv) {
         }
         last_streams = in;
 
-        // The output norm is the same blend without inject rows. Then the LM head, a vocab-long
-        // matvec.
-        encode_hc_mix(enc, p, head_mix_w, in, head_mix, eps);
-        enc.group("LM head");
-        encode_matvec<8>(enc, p.matvec_r8, weights, output_w, head_mix.mixed, logits, kEmbd,
-                         static_cast<std::uint32_t>(vocab));
+        encode_head(enc);
     };
 
     // Every step's dispatches, recorded once for position 0.
@@ -2093,12 +2725,70 @@ int run_bringup(int argc, char **argv) {
     };
 
     std::vector<Top2> top; // after each step
+    const auto start = std::chrono::steady_clock::now();
+    std::size_t first = 0; // the first step that runs on its own
+    // The whole batches of the prompt. top has no entry for their tokens, except for the last one
+    // of the prompt.
+    for (; batch && first + kBatch <= ref.prompt.size(); first += kBatch) {
+        const auto pos = static_cast<std::uint32_t>(first);
+        std::memcpy(batch->tokens->contents(), &tokens[first], kBatch * sizeof(std::uint32_t));
+        for (std::size_t t = 0; t < kBatch; ++t) {
+            const auto rows = ple_rows(ple_hash, std::span(tokens).first(first + t + 1));
+            std::memcpy(static_cast<char *>(batch->ple_rows->contents()) + (t * sizeof(rows)),
+                        rows.data(), sizeof(rows));
+        }
+        Encoder enc(access);
+        BatchEncoder b(enc, p, weights, *batch,
+                       {.eps = eps, .freq_base = config.freq_base, .pos = pos});
+        b.embed(*embd);
+        for (std::size_t i = 0; i < n_layers; ++i) {
+            if (i == kPleLayer) {
+                b.ple(ple);
+            }
+            b.layer(layers[i]);
+        }
+        const bool last = first + kBatch == ref.prompt.size();
+        if (last) {
+            // The last token's streams to where the one-token path has them.
+            const EltArgs copy_args{kHc, 1.0F};
+            enc.setComputePipelineState(p.scale);
+            enc.setBuffer(batch->streams, std::size_t{kBatch - 1} * kHc * sizeof(float), 0);
+            enc.setBuffer(last_streams, 0, 1);
+            enc.setBytes(&copy_args, sizeof(copy_args), 2);
+            dispatch_elementwise(enc, kHc);
+            encode_head(enc);
+        }
+        if (qwen4::run_pass(qwen4::encode_pass(queue, enc, prof), [] {}, prof) < 0) {
+            return 1;
+        }
+        top.resize(first + kBatch);
+        if (last) {
+            top.back() = top_two(std::span(data(logits), vocab));
+            if (dumping) {
+                dump.step(static_cast<int>(first + kBatch - 1));
+                dump.write("logits", data(logits), {static_cast<std::int64_t>(vocab)});
+            }
+        }
+    }
+    double prompt_ms = 0;
     // Time spent on the generated tokens that are fed back in, dumps left out.
     std::chrono::duration<double, std::milli> decode_ms{0};
     double decode_gpu_ms = 0;
     MTL::CommandBuffer *next = nullptr; // the next step, already encoded
-    for (std::size_t step = 0; step < n_steps; ++step) {
+    const auto prompt_done = [&] {
+        const std::chrono::duration<double, std::milli> ms =
+            std::chrono::steady_clock::now() - start;
+        prompt_ms = ms.count();
+    };
+    if (first == ref.prompt.size()) {
+        prompt_done();
+    }
+    for (std::size_t step = first; step < n_steps; ++step) {
         if (profile && step == ref.prompt.size()) {
+            if (batch) {
+                std::printf("the prompt, per command buffer (a batch or a token)\n");
+                profile->print();
+            }
             profile->clear(); // the prompt's first steps read weights from the SSD
         }
         const auto t0 = std::chrono::steady_clock::now();
@@ -2146,6 +2836,9 @@ int run_bringup(int argc, char **argv) {
             return 1;
         }
         top.push_back(top_two(std::span(data(logits), vocab)));
+        if (step + 1 == ref.prompt.size()) {
+            prompt_done();
+        }
         if (step >= ref.prompt.size()) {
             decode_ms += std::chrono::steady_clock::now() - t0;
             decode_gpu_ms += gpu_ms;
@@ -2156,6 +2849,9 @@ int run_bringup(int argc, char **argv) {
         std::printf("wrote %zu steps to %s\n", n_steps, opts->out.c_str());
     }
     const bool same = !generate || print_generated(top, ref);
+    std::printf("prompt: %.1f tok/s over %zu tokens, %zu of them in batches of %u\n",
+                static_cast<double>(ref.prompt.size()) * 1e3 / prompt_ms, ref.prompt.size(), first,
+                kBatch);
     if (n_steps > ref.prompt.size()) {
         const auto n = static_cast<double>(n_steps - ref.prompt.size());
         std::printf("decode: %.1f tok/s over %.0f tokens, %.2f ms per token, %.2f ms of it GPU\n",

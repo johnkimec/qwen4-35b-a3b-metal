@@ -197,6 +197,63 @@ inline uint part_size(uint n4) {
     return n4 + 1;
 }
 
+// The softmax and the weighted sum of v over 32 cells for one query head. q is the head's query. k
+// and v point at the lane's first numbers of its K and V head in the first cell. row4 is a cache
+// row in float4s, and bit t of keep is set when cell t is kept. mine gets the result.
+inline void attn_chunk(device const float4* q, device const half4* k, device const half4* v,
+                       uint row4, uint keep, device float4* mine, constant AttnArgs& a, uint lane) {
+    constexpr uint kChunk = 32;
+    const uint n4 = a.head_dim / 4;
+
+    // The scores, 8 cells at a time. This lane's part of the 8 dots, then their sums over the
+    // lanes.
+    float4 qh[kParts];
+    UNROLL for (uint j = 0; j < kParts; ++j) {
+        const half4 r = half4(q[lane + 32 * j]);
+        qh[j] = float4(r);
+    }
+    float s[kChunk];
+    float top = -FLT_MAX / 2;
+    UNROLL for (uint t0 = 0; t0 < kChunk; t0 += 8) {
+        float d[8];
+        UNROLL for (uint t = 0; t < 8; ++t) {
+            d[t] = 0.0f;
+            UNROLL for (uint j = 0; j < kParts; ++j) {
+                d[t] += dot(float4(k[(t0 + t) * row4 + 32 * j]), qh[j]);
+            }
+        }
+        UNROLL for (uint t = 0; t < 8; ++t) {
+            s[t0 + t] = simd_sum(d[t]) * a.scale;
+            top = (keep >> (t0 + t) & 1u) != 0 ? max(top, s[t0 + t]) : top;
+        }
+    }
+
+    float sum = 0.0f;
+    float4 o[kParts] = {float4(0.0f), float4(0.0f)};
+    UNROLL for (uint t0 = 0; t0 < kChunk; t0 += 8) {
+        half4 vt[8][kParts];
+        UNROLL for (uint t = 0; t < 8; ++t) {
+            UNROLL for (uint j = 0; j < kParts; ++j) {
+                vt[t][j] = v[(t0 + t) * row4 + 32 * j];
+            }
+        }
+        UNROLL for (uint t = 0; t < 8; ++t) {
+            const float w = (keep >> (t0 + t) & 1u) != 0 ? exp(s[t0 + t] - top) : 0.0f;
+            sum += w;
+            UNROLL for (uint j = 0; j < kParts; ++j) {
+                o[j] += float4(vt[t][j]) * w;
+            }
+        }
+    }
+
+    for (uint j = 0; j < kParts; ++j) {
+        mine[lane + 32 * j] = o[j];
+    }
+    if (lane == 0) {
+        mine[n4] = float4(top, sum, 0.0f, 0.0f);
+    }
+}
+
 // The first half of attn_pregate, softmax(q . k * scale) over the kept cells, times v. One SIMD
 // group per 32 cells and query head (grid x and y), each with its own max and sum for the softmax.
 // Follows kernel_flash_attn_ext_vec with an f16 cache (fa_vec_common.metal), which also cuts the
@@ -229,54 +286,8 @@ kernel void qsa_attn(device const float4* q    [[buffer(0)]],
     // waits for memory 32 times.
     const uint keep = simd_or(mask[c0 + lane] >= 0.0f ? 1u << lane : 0u);
 
-    // The scores, 8 cells at a time. This lane's part of the 8 dots, then their sums over the
-    // lanes.
-    float4 qh[kParts];
-    UNROLL for (uint j = 0; j < kParts; ++j) {
-        const half4 r = half4(q[h * n4 + lane + 32 * j]);
-        qh[j] = float4(r);
-    }
-    float s[kChunk];
-    float top = -FLT_MAX / 2;
-    UNROLL for (uint t0 = 0; t0 < kChunk; t0 += 8) {
-        float d[8];
-        UNROLL for (uint t = 0; t < 8; ++t) {
-            d[t] = 0.0f;
-            UNROLL for (uint j = 0; j < kParts; ++j) {
-                d[t] += dot(float4(k[first + (t0 + t) * row4 + 32 * j]), qh[j]);
-            }
-        }
-        UNROLL for (uint t = 0; t < 8; ++t) {
-            s[t0 + t] = simd_sum(d[t]) * a.scale;
-            top = (keep >> (t0 + t) & 1u) != 0 ? max(top, s[t0 + t]) : top;
-        }
-    }
-
-    float sum = 0.0f;
-    float4 o[kParts] = {float4(0.0f), float4(0.0f)};
-    UNROLL for (uint t0 = 0; t0 < kChunk; t0 += 8) {
-        half4 vt[8][kParts];
-        UNROLL for (uint t = 0; t < 8; ++t) {
-            UNROLL for (uint j = 0; j < kParts; ++j) {
-                vt[t][j] = v[first + (t0 + t) * row4 + 32 * j];
-            }
-        }
-        UNROLL for (uint t = 0; t < 8; ++t) {
-            const float w = (keep >> (t0 + t) & 1u) != 0 ? exp(s[t0 + t] - top) : 0.0f;
-            sum += w;
-            UNROLL for (uint j = 0; j < kParts; ++j) {
-                o[j] += float4(vt[t][j]) * w;
-            }
-        }
-    }
-
-    device float4* mine = part_out + (h * (a.n_cells / kChunk) + chunk) * part_size(n4);
-    for (uint j = 0; j < kParts; ++j) {
-        mine[lane + 32 * j] = o[j];
-    }
-    if (lane == 0) {
-        mine[n4] = float4(top, sum, 0.0f, 0.0f);
-    }
+    attn_chunk(q + h * n4, k + first, v + first, row4, keep,
+               part_out + (h * (a.n_cells / kChunk) + chunk) * part_size(n4), a, lane);
 }
 
 // The second half of attn_pregate, one SIMD group per query head. Each block's numbers are relative
@@ -334,4 +345,114 @@ kernel void attn_gate(device const float* x    [[buffer(0)]],
     const float s = 1.0f / (1.0f + exp(-gate[i]));
     sig[i] = s;
     y[i] = x[i] * s;
+}
+
+// The steps below are for a batch of 32 tokens at positions pos to pos + 31. Every buffer but the
+// caches holds one token after the other.
+
+// Same layout as RopeBatchArgs in tools/bringup.cpp.
+struct RopeBatchArgs {
+    uint n;          // numbers per row, all heads
+    uint head_dim;   // numbers per head
+    uint n_rot;      // numbers per head that turn, the rest are copied
+    float freq_base; // qwen4exp.rope.freq_base
+    uint pos;        // the first row's position
+    uint pos_step;   // from one row to the next, 1 for tokens and 4 for indexer blocks
+};
+
+// rope, each row at its own position.
+kernel void rope_batch(device const float* x     [[buffer(0)]],
+                       device float* y           [[buffer(1)]],
+                       constant RopeBatchArgs& a [[buffer(2)]],
+                       uint i [[thread_position_in_grid]]) {
+    const uint d = i % a.head_dim;
+    if (d >= a.n_rot) {
+        y[i] = x[i];
+        return;
+    }
+    const uint n_pairs = a.n_rot / 2;
+    const uint pair = d % n_pairs;
+    const float inv_ndims = -1.0f / float(a.n_rot);
+    const float pos = float(a.pos + i / a.n * a.pos_step);
+    const float theta = pos * pow(a.freq_base, inv_ndims * float(2 * pair));
+    const float c = cos(theta);
+    const float s = sin(theta);
+    const float x0 = x[i - d + pair];
+    const float x1 = x[i - d + pair + n_pairs];
+    y[i] = d < n_pairs ? x0 * c - x1 * s : x0 * s + x1 * c;
+}
+
+// Same layout as IndexerBatchArgs in tools/bringup.cpp.
+struct IndexerBatchArgs {
+    uint dim;   // numbers per key. a cache row is the raw key, then the pooled key
+    uint block; // tokens per block
+    uint pos;   // the first token's cache row, a multiple of block
+};
+
+// The raw indexer keys of the batch into the f16 cache. One thread per number.
+kernel void indexer_store_batch(device const float* x        [[buffer(0)]],
+                                device half* cache           [[buffer(1)]],
+                                constant IndexerBatchArgs& a [[buffer(2)]],
+                                uint i [[thread_position_in_grid]]) {
+    cache[ulong(a.pos + i / a.dim) * 2 * a.dim + i % a.dim] = half(x[i]);
+}
+
+// indexer_pool for each block of the batch.
+kernel void indexer_pool_batch(device const half* cache     [[buffer(0)]],
+                               device float* y              [[buffer(1)]],
+                               constant IndexerBatchArgs& a [[buffer(2)]],
+                               uint i [[thread_position_in_grid]]) {
+    const uint first = a.pos + i / a.dim * a.block;
+    float sum = 0.0f;
+    for (uint b = 0; b < a.block; ++b) {
+        sum += float(cache[ulong(first + b) * 2 * a.dim + i % a.dim]);
+    }
+    y[i] = sum * (1.0f / float(a.block));
+}
+
+// The pooled keys, each stored with the last token of its block.
+kernel void indexer_store_pool_batch(device const float* x        [[buffer(0)]],
+                                     device half* cache           [[buffer(1)]],
+                                     constant IndexerBatchArgs& a [[buffer(2)]],
+                                     uint i [[thread_position_in_grid]]) {
+    const uint cell = a.pos + i / a.dim * a.block + a.block - 1;
+    cache[ulong(cell) * 2 * a.dim + a.dim + i % a.dim] = half(x[i]);
+}
+
+// qsa_attn for a batch. Grid y counts the query heads of all tokens, and qsa_attn_merge finishes
+// them as if they were heads of one token.
+// note(johnkimec): a token reads the cells up to its own. the indexer keeps every block below 2048
+// tokens (indexer_mask), so its scores are not needed here. past that, this needs the real mask.
+kernel void qsa_attn_batch(device const float4* q  [[buffer(0)]],
+                           device const half4* k   [[buffer(1)]],
+                           device const half4* v   [[buffer(2)]],
+                           device float4* part_out [[buffer(3)]],
+                           constant AttnArgs& a    [[buffer(4)]],
+                           constant uint& pos      [[buffer(5)]],
+                           uint2 group [[threadgroup_position_in_grid]],
+                           uint sg     [[simdgroup_index_in_threadgroup]],
+                           uint n_sg   [[simdgroups_per_threadgroup]],
+                           uint lane   [[thread_index_in_simdgroup]]) {
+    constexpr uint kChunk = 32;
+    const uint chunk = group.x * n_sg + sg;
+    const uint c0 = chunk * kChunk;
+    const uint h = group.y % a.n_heads;
+    const uint last = pos + group.y / a.n_heads; // the token's own cell
+    const uint n4 = a.head_dim / 4;
+    const uint row4 = a.n_kv_heads * n4;
+    const uint first = c0 * row4 + (h / (a.n_heads / a.n_kv_heads)) * n4 + lane;
+    device float4* mine = part_out + (group.y * (a.n_cells / kChunk) + chunk) * part_size(n4);
+    if (c0 > last) {
+        // No cell to read. A sum of 0 adds nothing in qsa_attn_merge.
+        for (uint j = 0; j < kParts; ++j) {
+            mine[lane + 32 * j] = float4(0.0f);
+        }
+        if (lane == 0) {
+            mine[n4] = float4(-FLT_MAX / 2, 0.0f, 0.0f, 0.0f);
+        }
+        return;
+    }
+    const uint n_keep = min(last - c0 + 1, kChunk);
+    const uint keep = n_keep == kChunk ? ~0u : (1u << n_keep) - 1;
+    attn_chunk(q + group.y * n4, k + first, v + first, row4, keep, mine, a, lane);
 }

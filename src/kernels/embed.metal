@@ -35,3 +35,19 @@ kernel void embed_q8_0(device const block_q8_0* table [[buffer(0)]],
         streams[s * a.n_embd + i] = v;
     }
 }
+
+// The embeddings of 32 tokens, each as its 4 equal streams, for reading a prompt in batches. One
+// thread per number of one stream.
+kernel void embed_batch(device const block_q8_0* table [[buffer(0)]],
+                        device const uint* tokens      [[buffer(1)]],
+                        device float* streams          [[buffer(2)]],
+                        constant EmbedArgs& a          [[buffer(3)]],
+                        uint i [[thread_position_in_grid]]) {
+    const uint t = i / a.n_embd;
+    const uint c = i % a.n_embd;
+    device const block_q8_0& b = table[ulong(tokens[t]) * (a.n_embd / 32) + c / 32];
+    const float v = float(b.d) * float(b.qs[c % 32]);
+    for (uint s = 0; s < a.n_streams; ++s) {
+        streams[(t * a.n_streams + s) * a.n_embd + c] = v;
+    }
+}

@@ -198,3 +198,51 @@ kernel void hc_post(device const float* residual [[buffer(0)]],
     const float w = (1.0f / (1.0f + exp(-inject[s]))) * 2.0f;
     out[j] = block[j % a.n_embd] * w + residual[j];
 }
+
+// The blends for a batch of tokens. The matrix products between these steps are matmul's, and every
+// buffer holds one token after the other. The arithmetic is that of the kernels above.
+
+// What hc_down does after its sums: low times 1 / n_streams, in place, and silu of its first n_low
+// numbers. One thread per number of low.
+kernel void hc_low_batch(device float* low       [[buffer(0)]],
+                         device float* lo_silu   [[buffer(1)]],
+                         constant HcMixArgs& a   [[buffer(2)]],
+                         uint i [[thread_position_in_grid]]) {
+    const uint t = i / a.n_down;
+    const uint row = i % a.n_down;
+    const float v = low[i] * (1.0f / float(a.n_streams));
+    low[i] = v;
+    if (row < a.n_low) {
+        lo_silu[t * a.n_low + row] = v / (1.0f + exp(-v));
+    }
+}
+
+// What hc_up_mix does after its sums: the mean over the streams of hc_norm times sigmoid(gate). One
+// thread per number of the result.
+kernel void hc_mix_batch(device const float* gate   [[buffer(0)]],
+                         device const float* normed [[buffer(1)]],
+                         device float* mixed        [[buffer(2)]],
+                         constant HcMixArgs& a      [[buffer(3)]],
+                         uint i [[thread_position_in_grid]]) {
+    const uint first = i / a.n_embd * a.n_embd * a.n_streams + i % a.n_embd;
+    float sum = 0.0f;
+    for (uint s = 0; s < a.n_streams; ++s) {
+        const uint j = first + s * a.n_embd;
+        sum += normed[j] * (1.0f / (1.0f + exp(-gate[j])));
+    }
+    mixed[i] = sum * (1.0f / float(a.n_streams));
+}
+
+// hc_post, with each token's inject weights after the n_low numbers of its row of low.
+kernel void hc_post_batch(device const float* residual [[buffer(0)]],
+                          device const float* block    [[buffer(1)]],
+                          device const float* low      [[buffer(2)]],
+                          device float* out            [[buffer(3)]],
+                          constant HcMixArgs& a        [[buffer(4)]],
+                          uint j [[thread_position_in_grid]]) {
+    const uint s = j / a.n_embd;
+    const uint t = s / a.n_streams;
+    const float inject = low[t * a.n_down + a.n_low + s % a.n_streams];
+    const float w = (1.0f / (1.0f + exp(-inject))) * 2.0f;
+    out[j] = block[t * a.n_embd + j % a.n_embd] * w + residual[j];
+}

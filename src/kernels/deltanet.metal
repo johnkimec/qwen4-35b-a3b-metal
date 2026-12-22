@@ -168,3 +168,129 @@ kernel void gdn_out_gate(device const float* x [[buffer(0)]],
     }
     y[i] = (x[i] * w[i % a.head_dim]) * (1.0f / (1.0f + exp(-z[i])));
 }
+
+// The same steps for a batch of 32 tokens. Every buffer but the states holds one token after the
+// other, and the arithmetic is that of the kernels above.
+constant uint kBatch = 32;
+#define UNROLL _Pragma("clang loop unroll(full)")
+
+// gdn_gates. One thread per token and head.
+kernel void gdn_gates_batch(device const float* ba    [[buffer(0)]],
+                            device const float* dt    [[buffer(1)]],
+                            device const float* ssm_a [[buffer(2)]],
+                            device float* beta        [[buffer(3)]],
+                            device float* gate        [[buffer(4)]],
+                            constant GateArgs& a      [[buffer(5)]],
+                            uint i [[thread_position_in_grid]]) {
+    const uint h = i % a.n_heads;
+    const uint first = i / a.n_heads * 2 * a.n_heads;
+    beta[i] = 1.0f / (1.0f + exp(-ba[first + h]));
+    const float v = ba[first + a.n_heads + h] + dt[h];
+    const float sp = v > 20.0f ? v : log1p_f32(precise::exp(v));
+    gate[i] = sp * ssm_a[h];
+}
+
+// Same layout as ConvBatchArgs in tools/bringup.cpp.
+struct ConvBatchArgs {
+    uint n_channels; // q, k and v channels
+    uint n_qk;       // of them q and k
+    uint x_stride;   // numbers per token in x
+};
+
+// gdn_conv, with q and k written to qk and v to a buffer of its own. One thread per channel takes
+// the 32 tokens in order.
+kernel void gdn_conv_batch(device const float* x      [[buffer(0)]],
+                           device const float* w      [[buffer(1)]],
+                           device float* state        [[buffer(2)]],
+                           device float* qk           [[buffer(3)]],
+                           device float* v            [[buffer(4)]],
+                           constant ConvBatchArgs& a  [[buffer(5)]],
+                           uint c [[thread_position_in_grid]]) {
+    device float* s = state + ulong(c) * 3;
+    const float4 wc = reinterpret_cast<device const packed_float4*>(w)[c];
+    float in[3 + kBatch]; // the 3 inputs before the batch, then the batch's own
+    UNROLL for (uint t = 0; t < 3; ++t) {
+        in[t] = s[t];
+    }
+    UNROLL for (uint t = 0; t < kBatch; ++t) {
+        in[3 + t] = x[t * a.x_stride + c];
+    }
+    const bool is_v = c >= a.n_qk;
+    device float* out = is_v ? v + (c - a.n_qk) : qk + c;
+    const uint stride = is_v ? a.n_channels - a.n_qk : a.n_qk;
+    UNROLL for (uint t = 0; t < kBatch; ++t) {
+        float sum = in[t] * wc[0];
+        sum += in[t + 1] * wc[1];
+        sum += in[t + 2] * wc[2];
+        sum += in[t + 3] * wc[3];
+        out[t * stride] = sum / (1.0f + exp(-sum));
+    }
+    UNROLL for (uint t = 0; t < 3; ++t) {
+        s[t] = in[kBatch + t];
+    }
+}
+
+// gdn_recurrent. qk holds a token's q heads, then its k heads. The SIMD group of a state row reads
+// the row once, takes the 32 tokens in order and writes it back once.
+kernel void gdn_recurrent_batch(device const float4* qk   [[buffer(0)]],
+                                device const float* v     [[buffer(1)]],
+                                device const float* gate  [[buffer(2)]],
+                                device const float* beta  [[buffer(3)]],
+                                device float4* state      [[buffer(4)]],
+                                device float* out         [[buffer(5)]],
+                                constant RecurrentArgs& a [[buffer(6)]],
+                                uint tg   [[threadgroup_position_in_grid]],
+                                uint sg   [[simdgroup_index_in_threadgroup]],
+                                uint n_sg [[simdgroups_per_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint kDim = 128;
+    constexpr uint kAhead = 8; // tokens read before the first is used
+    const uint row = tg * n_sg + sg;
+    const uint h = row / kDim;
+    const uint q4 = a.n_k_heads * (kDim / 4); // float4s of all q heads, k follows
+    device const float4* qh = qk + (h % a.n_k_heads) * (kDim / 4) + lane;
+    float4 m = state[ulong(row) * (kDim / 4) + lane];
+    for (uint t0 = 0; t0 < kBatch; t0 += kAhead) {
+        float4 q[kAhead];
+        float4 k[kAhead];
+        float vt[kAhead];
+        float decay[kAhead];
+        float write[kAhead];
+        UNROLL for (uint i = 0; i < kAhead; ++i) {
+            const uint t = t0 + i;
+            q[i] = qh[t * 2 * q4];
+            k[i] = qh[t * 2 * q4 + q4];
+            vt[i] = v[t * a.n_heads * kDim + row];
+            decay[i] = gate[t * a.n_heads + h];
+            write[i] = beta[t * a.n_heads + h];
+        }
+        UNROLL for (uint i = 0; i < kAhead; ++i) {
+            m *= exp(decay[i]);
+            const float d = (vt[i] - simd_sum(dot(m, k[i]))) * write[i];
+            m += k[i] * d;
+            const float o = simd_sum(dot(m, q[i]));
+            if (lane == 0) {
+                out[(t0 + i) * a.n_heads * kDim + row] = o * a.scale;
+            }
+        }
+    }
+    state[ulong(row) * (kDim / 4) + lane] = m;
+}
+
+// Same layout as OutGateBatchArgs in tools/bringup.cpp.
+struct OutGateBatchArgs {
+    uint n;        // numbers per token, all heads
+    uint head_dim; // numbers per head, the length of w
+    uint z_stride; // numbers per token in z
+};
+
+// gdn_out_gate. One thread per number.
+kernel void gdn_out_gate_batch(device const float* x        [[buffer(0)]],
+                               device const float* w        [[buffer(1)]],
+                               device const float* z        [[buffer(2)]],
+                               device float* y              [[buffer(3)]],
+                               constant OutGateBatchArgs& a [[buffer(4)]],
+                               uint i [[thread_position_in_grid]]) {
+    const float zi = z[i / a.n * a.z_stride + i % a.n];
+    y[i] = (x[i] * w[i % a.head_dim]) * (1.0f / (1.0f + exp(-zi)));
+}

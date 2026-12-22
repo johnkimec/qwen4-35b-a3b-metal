@@ -1,0 +1,142 @@
+// Matrix x 32 vectors, Y = X W^T, for reading a prompt in batches of 32 tokens. W is a GGUF Q8_0,
+// BF16 or F32 matrix, X and Y are float with one row per token.
+#include <metal_stdlib>
+using namespace metal;
+
+// Same layout as MatvecArgs in tools/bringup.cpp.
+struct MatvecArgs {
+    uint n_in;   // weights per row, a multiple of 256
+    uint n_rows; // rows of W, the numbers per token in Y
+};
+
+#define UNROLL _Pragma("clang loop unroll(full)")
+
+// Weights 32b to 32b + 31 of a row, as fp32.
+struct RowQ8_0 {
+    struct Block {
+        half d;      // scale
+        char qs[32]; // weight = d x qs[i]
+    };
+    static uint row_bytes(uint n_in) {
+        return n_in / 32 * sizeof(Block);
+    }
+    static void read(device const char* row, uint b, thread float4* v) {
+        device const Block& block = reinterpret_cast<device const Block*>(row)[b];
+        device const packed_char4* q = reinterpret_cast<device const packed_char4*>(block.qs);
+        const float d = float(block.d);
+        UNROLL for (uint i = 0; i < 8; ++i) {
+            v[i] = float4(char4(q[i])) * d;
+        }
+    }
+};
+
+struct RowBf16 {
+    static uint row_bytes(uint n_in) {
+        return n_in * 2;
+    }
+    static void read(device const char* row, uint b, thread float4* v) {
+        device const ushort4* w = reinterpret_cast<device const ushort4*>(row) + b * 8;
+        UNROLL for (uint i = 0; i < 8; ++i) {
+            v[i] = as_type<float4>(uint4(w[i]) << 16);
+        }
+    }
+};
+
+struct RowF32 {
+    static uint row_bytes(uint n_in) {
+        return n_in * 4;
+    }
+    static void read(device const char* row, uint b, thread float4* v) {
+        device const float4* w = reinterpret_cast<device const float4*>(row) + b * 8;
+        UNROLL for (uint i = 0; i < 8; ++i) {
+            v[i] = w[i];
+        }
+    }
+};
+
+// One threadgroup per 32 rows of W, for all 32 tokens. Its SIMD groups share the columns, each
+// takes an equal stretch of them, and their results are added at the end. Per turn each lane
+// unpacks 32 weights of its own row into threadgroup memory, then 8x8 matrix products add those 32
+// columns to the SIMD group's 32 x 32 result.
+// note(johnkimec): the weights are read once for 32 tokens. one token at a time reads them 32
+// times, and that is where most of its time goes.
+// note(johnkimec): 8 SIMD groups per threadgroup, so that a matrix with few rows still fills the
+// GPU. the 260 rows of a blend are only 9 threadgroups, and with 1 SIMD group each they took 5
+// times as long. every matrix of the model is within about 10% of its best size this way.
+// note(johnkimec): the threadgroup memory is sized by kSg, since every threadgroup reserves all of
+// it. 32 KB for threadgroups of 1 SIMD group made the large matrices 3 to 4 times slower.
+// note(johnkimec): follows kernel_mul_mm (ggml-metal/kernels/mul_mm.metal), except that it unpacks
+// to fp32. llama.cpp unpacks Q8_0 to half, which rounds every weight.
+template <typename Row>
+kernel void matmul(device const char* w     [[buffer(0)]],
+                   device const float* x    [[buffer(1)]],
+                   device float* y          [[buffer(2)]],
+                   constant MatvecArgs& a   [[buffer(3)]],
+                   uint group     [[threadgroup_position_in_grid]],
+                   uint tid       [[thread_index_in_threadgroup]],
+                   uint n_threads [[threads_per_threadgroup]],
+                   uint sg        [[simdgroup_index_in_threadgroup]],
+                   uint lane      [[thread_index_in_simdgroup]]) {
+    constexpr uint kN = 32; // rows, tokens and columns per turn
+    constexpr uint kSg = 8; // SIMD groups per threadgroup, as kMatmulGroups in tools/bringup.cpp
+    // The unpacked weights, column by row, and at the end the result, token by row. 4 KB per SIMD
+    // group, so 8 of them fill the 32 KB a threadgroup may have.
+    threadgroup float shared[kSg * kN * kN];
+    threadgroup float* part = shared + sg * kN * kN;
+    const uint row0 = group * kN;
+    // Rows past the end repeat the last one and are not written.
+    device const char* wr = w + ulong(min(row0 + lane, a.n_rows - 1)) * Row::row_bytes(a.n_in);
+
+    simdgroup_float8x8 acc[4][4]; // token by row
+    UNROLL for (uint t = 0; t < 4; ++t) {
+        UNROLL for (uint r = 0; r < 4; ++r) {
+            acc[t][r] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+    }
+    const uint n_cols = a.n_in / kSg;
+    for (uint c0 = sg * n_cols; c0 < (sg + 1) * n_cols; c0 += kN) {
+        float4 v[8];
+        Row::read(wr, c0 / kN, v);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (uint i = 0; i < kN; ++i) {
+            part[i * kN + lane] = v[i / 4][i % 4];
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (uint c = 0; c < 4; ++c) {
+            simdgroup_float8x8 wm[4];
+            simdgroup_float8x8 xm[4];
+            UNROLL for (uint i = 0; i < 4; ++i) {
+                simdgroup_load(wm[i], part + c * 8 * kN + i * 8, kN);
+                simdgroup_load(xm[i], x + ulong(i * 8) * a.n_in + c0 + c * 8, a.n_in);
+            }
+            UNROLL for (uint t = 0; t < 4; ++t) {
+                UNROLL for (uint r = 0; r < 4; ++r) {
+                    simdgroup_multiply_accumulate(acc[t][r], xm[t], wm[r], acc[t][r]);
+                }
+            }
+        }
+    }
+
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    UNROLL for (uint t = 0; t < 4; ++t) {
+        UNROLL for (uint r = 0; r < 4; ++r) {
+            simdgroup_store(acc[t][r], part + t * 8 * kN + r * 8, kN);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < kN * kN; i += n_threads) {
+        float sum = shared[i];
+        UNROLL for (uint k = 1; k < kSg; ++k) {
+            sum += shared[k * kN * kN + i];
+        }
+        const uint row = row0 + i % kN;
+        if (row < a.n_rows) {
+            y[ulong(i / kN) * a.n_rows + row] = sum;
+        }
+    }
+}
+
+typedef decltype(matmul<RowQ8_0>) matmul_t;
+template [[host_name("matmul_q8_0")]] kernel matmul_t matmul<RowQ8_0>;
+template [[host_name("matmul_bf16")]] kernel matmul_t matmul<RowBf16>;
+template [[host_name("matmul_f32")]] kernel matmul_t matmul<RowF32>;
