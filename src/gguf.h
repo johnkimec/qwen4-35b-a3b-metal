@@ -69,10 +69,11 @@ struct Tensor {
 struct Array {
     std::uint32_t elem_type = 0; // GGUF value type of the elements
     std::uint64_t count = 0;
+    std::uint64_t offset = 0; // of the first element, from the start of the file
 };
 
-// note(johnkimec): arrays keep only their type and length. the 248K-token vocab is not needed
-// yet, and copying it would cost time on every load.
+// note(johnkimec): arrays keep their type, length and place in the file, not their elements.
+// copying the 248K-token vocab would cost time on every load. File::get_uints reads one when asked.
 using Value = std::variant<std::uint64_t, std::int64_t, double, bool, std::string, Array>;
 
 std::string to_string(const Value &v);
@@ -117,6 +118,9 @@ struct File {
     [[nodiscard]] std::optional<std::string> get_string(const std::string &key) const;
     [[nodiscard]] std::optional<std::uint64_t> get_uint(const std::string &key) const;
     [[nodiscard]] std::optional<double> get_float(const std::string &key) const;
+    // The elements of an integer array. nullopt if key is missing, is not an integer array or holds
+    // a negative number.
+    [[nodiscard]] std::optional<std::vector<std::uint64_t>> get_uints(const std::string &key) const;
 };
 
 } // namespace qwen4::gguf

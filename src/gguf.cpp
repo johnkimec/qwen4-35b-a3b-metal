@@ -256,6 +256,7 @@ Value read_value(Reader &r, VT t) {
     case VT::ARR: {
         const auto elem = static_cast<VT>(r.get<std::uint32_t>());
         const auto count = r.get<std::uint64_t>();
+        const std::uint64_t offset = r.pos();
         if (const std::uint64_t size = scalar_size(elem); size != 0) {
             r.skip(size * count);
         } else {
@@ -263,7 +264,7 @@ Value read_value(Reader &r, VT t) {
                 (void)read_value(r, elem);
             }
         }
-        return Array{static_cast<std::uint32_t>(elem), count};
+        return Array{static_cast<std::uint32_t>(elem), count, offset};
     }
     }
     throw bad_type(t);
@@ -405,6 +406,31 @@ std::optional<double> File::get_float(const std::string &key) const {
         return *d;
     }
     return std::nullopt;
+}
+
+std::optional<std::vector<std::uint64_t>> File::get_uints(const std::string &key) const {
+    const auto it = kv.find(key);
+    if (it == kv.end()) {
+        return std::nullopt;
+    }
+    const auto *a = std::get_if<Array>(&it->second);
+    if (a == nullptr) {
+        return std::nullopt;
+    }
+    Reader r(map);
+    r.skip(a->offset);
+    std::vector<std::uint64_t> out;
+    for (std::uint64_t i = 0; i < a->count; ++i) {
+        const Value v = read_value(r, static_cast<VT>(a->elem_type));
+        if (const auto *u = std::get_if<std::uint64_t>(&v)) {
+            out.push_back(*u);
+        } else if (const auto *s = std::get_if<std::int64_t>(&v); s != nullptr && *s >= 0) {
+            out.push_back(static_cast<std::uint64_t>(*s));
+        } else {
+            return std::nullopt;
+        }
+    }
+    return out;
 }
 
 } // namespace qwen4::gguf

@@ -5,17 +5,19 @@
 //   uv run python reference/compare_dump.py out/tiny refs/tiny-metal
 //
 // Feeds the same input tokens as the reference (the prompt, then the generated tokens, from
-// refs/tiny-metal/manifest.json), one per step. Today it runs the embedding and all of
-// layer 0: the attention blend (build_hc_mix in llama.cpp's src/models/qwen4exp.cpp), the DeltaNet
-// block (build_layer_attn_linear), its hc_combine into the streams, the FFN blend (build_hc_mix
-// again), the MoE FFN (build_layer_ffn) and its hc_combine. All in one command buffer per step.
-// Each new kernel adds its stage here, with its output dumped under llama.cpp's name.
+// refs/tiny-metal/manifest.json), one per step. Today it runs the embedding, the n-gram embedding
+// that layer 1 adds (build_inp_ple), and all of layer 0: the attention blend (build_hc_mix in
+// llama.cpp's src/models/qwen4exp.cpp), the DeltaNet block (build_layer_attn_linear), its
+// hc_combine into the streams, the FFN blend (build_hc_mix again), the MoE FFN (build_layer_ffn)
+// and its hc_combine. All in one command buffer per step. Each new kernel adds its stage here, with
+// its output dumped under llama.cpp's name.
 
 #include "dump.h"
 #include "gguf.h"
 #include "metal_util.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -24,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -62,6 +65,12 @@ constexpr std::uint32_t kExpertsUsed = 8; // qwen4exp.expert_used_count
 // build_moe_ffn (src/llama-graph.cpp) clamps the chosen weights' sum to the smallest normal f16 and
 // does not scale them.
 constexpr float kMinWeightSum = 6.103515625e-5F;
+
+constexpr std::uint32_t kPleNgram = 3;    // qwen4exp.ple.ngram_size, tokens hashed together
+constexpr std::uint32_t kPlePerNgram = 8; // qwen4exp.ple.heads_per_ngram
+constexpr std::uint32_t kPleHeads = (kPleNgram - 1) * kPlePerNgram; // 8 for 2-grams, 8 for 3-grams
+constexpr std::uint32_t kPleHeadDim = 128;                  // embedding_length_per_layer_input
+constexpr std::uint32_t kPleEmbd = kPleHeads * kPleHeadDim; // 2048 floats
 
 constexpr std::uint32_t kNormThreads = 256; // per stream, 8 numbers each
 constexpr std::uint32_t kEltThreads = 256;
@@ -145,6 +154,79 @@ struct CombineArgs {
     std::uint32_t n_embd;
     std::uint32_t n_used;
 };
+
+// Same layout as PleLookupArgs in ple.metal.
+struct PleLookupArgs {
+    std::uint32_t head_dim;
+};
+
+// The constants of the PLE n-gram hash, from the GGUF's qwen4exp.ple keys. Head h owns vocab[h]
+// rows of per_layer_token_embd, starting at row offset[h].
+struct PleHash {
+    std::uint64_t eos = 0;
+    std::array<std::uint64_t, kPleNgram> multiplier{};
+    std::array<std::uint64_t, kPleHeads> offset{};
+    std::array<std::uint64_t, kPleHeads> vocab{};
+};
+
+// Reads the hash constants. Throws if a key is missing, has the wrong length, or gives a head rows
+// past n_rows, the row count of per_layer_token_embd.
+PleHash read_ple_hash(const File &f, std::uint64_t n_rows) {
+    const auto fill = [&f](const std::string &key, std::span<std::uint64_t> out) {
+        const auto v = f.get_uints(key);
+        if (!v || v->size() != out.size()) {
+            throw std::runtime_error(key + " is not " + std::to_string(out.size()) + " integers");
+        }
+        std::ranges::copy(*v, out.begin());
+    };
+    PleHash h;
+    fill("qwen4exp.ple.layer_multipliers", h.multiplier);
+    fill("qwen4exp.ple.head_offsets", h.offset);
+    fill("qwen4exp.ple.head_vocab_sizes", h.vocab);
+    const auto eos = f.get_uint("qwen4exp.ple.eos_token_id");
+    if (!eos) {
+        throw std::runtime_error("no qwen4exp.ple.eos_token_id");
+    }
+    h.eos = *eos;
+    for (std::uint32_t i = 0; i < kPleHeads; ++i) {
+        if (h.vocab.at(i) == 0 || h.offset.at(i) > n_rows ||
+            h.vocab.at(i) > n_rows - h.offset.at(i)) {
+            throw std::runtime_error("PLE head " + std::to_string(i) + " runs past the table");
+        }
+    }
+    return h;
+}
+
+// The table row of each PLE head for the last token in seen, which holds every token so far
+// (llm_graph_input_qwen4exp_ple::set_input). Heads 0 to 7 hash the last 2 tokens, 8 to 15 the
+// last 3.
+std::array<std::uint32_t, kPleHeads> ple_rows(const PleHash &h,
+                                              std::span<const std::uint32_t> seen) {
+    // note(johnkimec): an earlier EOS hides itself and everything before it, and a token before the
+    // start counts as EOS too. the current token is not checked, so an EOS still sees its own past.
+    std::array<std::uint64_t, kPleNgram> ctx{}; // newest first
+    ctx.fill(h.eos);
+    ctx[0] = seen.back();
+    for (std::size_t s = 1; s < kPleNgram && s < seen.size(); ++s) {
+        const std::uint32_t t = seen[seen.size() - 1 - s];
+        if (t == h.eos) {
+            break;
+        }
+        ctx.at(s) = t;
+    }
+
+    std::array<std::uint32_t, kPleHeads> rows{};
+    std::uint64_t mixed = ctx[0] * h.multiplier[0];
+    for (std::uint32_t n = 1; n < kPleNgram; ++n) {
+        mixed ^= ctx.at(n) * h.multiplier.at(n);
+        for (std::uint32_t g = 0; g < kPlePerNgram; ++g) {
+            const std::uint32_t head = ((n - 1) * kPlePerNgram) + g;
+            rows.at(head) =
+                static_cast<std::uint32_t>((mixed % h.vocab.at(head)) + h.offset.at(head));
+        }
+    }
+    return rows;
+}
 
 // The tensor called name, checked to be type with ne[0] = in, ne[1] = out and ne[2] = mats (the
 // experts of a 3D tensor, else 1). Throws if not.
@@ -336,7 +418,10 @@ int run_bringup(int argc, char **argv) {
         f.get_uint("qwen4exp.expert_shared_feed_forward_length") != kShexpFf ||
         f.get_uint("qwen4exp.expert_feed_forward_length") != kExpertFf ||
         f.get_uint("qwen4exp.expert_count") != kExperts ||
-        f.get_uint("qwen4exp.expert_used_count") != kExpertsUsed) {
+        f.get_uint("qwen4exp.expert_used_count") != kExpertsUsed ||
+        f.get_uint("qwen4exp.ple.ngram_size") != kPleNgram ||
+        f.get_uint("qwen4exp.ple.heads_per_ngram") != kPlePerNgram ||
+        f.get_uint("qwen4exp.embedding_length_per_layer_input") != kPleHeadDim) {
         return qwen4::die("not a qwen4exp model with the expected widths");
     }
     const std::optional<double> eps = f.get_float("qwen4exp.attention.layer_norm_rms_epsilon");
@@ -353,6 +438,14 @@ int run_bringup(int argc, char **argv) {
             return qwen4::die(("token " + std::to_string(t) + " is past the vocab").c_str());
         }
     }
+
+    // The n-gram table, 67072 rows in the tiny model and 160003584 in the real one.
+    const Tensor *ple_table = f.find("per_layer_token_embd.weight");
+    if (ple_table == nullptr || ple_table->type != qwen4::gguf::Type::IQ4_NL ||
+        ple_table->ne[0] != kPleHeadDim) {
+        return qwen4::die("per_layer_token_embd.weight is not IQ4_NL [128, rows]");
+    }
+    const PleHash ple_hash = read_ple_hash(f, ple_table->ne[1]);
 
     // Layer 0's two blends. The attention blend's matrices are Q8_0, the FFN blend's are BF16.
     using qwen4::gguf::Type;
@@ -428,10 +521,11 @@ int run_bringup(int argc, char **argv) {
         qwen4::make_pipeline(device, "q4k_matvec.metal", "q4k_matvec_id");
     MTL::ComputePipelineState *moe_combine =
         qwen4::make_pipeline(device, "ffn.metal", "moe_combine");
+    MTL::ComputePipelineState *ple_lookup = qwen4::make_pipeline(device, "ple.metal", "ple_lookup");
     const std::vector<MTL::ComputePipelineState *> pipelines{
-        embed,       rms_norm,   mul,        scale,         silu,         matvec,  hc_pre,
-        bf16_matvec, gdn_gates,  gdn_conv,   gdn_recurrent, gdn_out_gate, hc_post, swiglu,
-        f32_matvec,  shexp_gate, moe_router, expert_matvec, moe_combine};
+        embed,       rms_norm,   mul,        scale,         silu,         matvec,    hc_pre,
+        bf16_matvec, gdn_gates,  gdn_conv,   gdn_recurrent, gdn_out_gate, hc_post,   swiglu,
+        f32_matvec,  shexp_gate, moe_router, expert_matvec, moe_combine,  ple_lookup};
     if (std::ranges::find(pipelines, nullptr) != pipelines.end()) {
         return 1;
     }
@@ -443,6 +537,9 @@ int run_bringup(int argc, char **argv) {
     };
     MTL::Buffer *x = floats(kEmbd);
     MTL::Buffer *streams = floats(kHc);
+    MTL::Buffer *ple_row_ids = device->newBuffer(std::size_t{kPleHeads} * sizeof(std::uint32_t),
+                                                 MTL::ResourceStorageModeShared);
+    MTL::Buffer *ple_embd = floats(kPleEmbd);
     const auto mix_buffers = [&floats]() {
         return HcMixBuffers{floats(kHc),      floats(kHc), floats(kLowRank + kStreams),
                             floats(kLowRank), floats(kHc), floats(kEmbd)};
@@ -494,6 +591,8 @@ int run_bringup(int argc, char **argv) {
                                              token,
                                              x,
                                              streams,
+                                             ple_row_ids,
+                                             ple_embd,
                                              attn_mix.norm,
                                              attn_mix.hc_norm,
                                              attn_mix.lo_inject,
@@ -543,6 +642,7 @@ int run_bringup(int argc, char **argv) {
     }
 
     const EmbedArgs embed_args{kEmbd, kStreams};
+    const PleLookupArgs ple_lookup_args{kPleHeadDim};
     const HcMixPipelines mix_pipelines{rms_norm, mul, scale, silu, hc_pre};
     const HcMixWeights attn_mix_w{weights, attn_gamma.offset, attn_down_inject.offset,
                                   attn_up.offset, matvec};
@@ -589,6 +689,14 @@ int run_bringup(int argc, char **argv) {
         enc->setBuffer(streams, 0, 3);
         enc->setBytes(&embed_args, sizeof(embed_args), 4);
         enc->dispatchThreads(MTL::Size(kEmbd, 1, 1), MTL::Size(256, 1, 1));
+
+        // ple_embd: the 16 rows picked by the n-gram hash. Layer 1 reads it.
+        enc->setComputePipelineState(ple_lookup);
+        enc->setBuffer(weights, ple_table->offset, 0);
+        enc->setBuffer(ple_row_ids, 0, 1);
+        enc->setBuffer(ple_embd, 0, 2);
+        enc->setBytes(&ple_lookup_args, sizeof(ple_lookup_args), 3);
+        dispatch_elementwise(enc, kPleEmbd);
 
         // The attention blend: norm-0, hc_norm-0, hc_inject-0, hc_gate-0, hc_mixed-0.
         encode_hc_mix(enc, mix_pipelines, attn_mix_w, streams, attn_mix, static_cast<float>(*eps));
@@ -758,6 +866,10 @@ int run_bringup(int argc, char **argv) {
     std::vector<float> hc_init(kHc);
     for (std::size_t step = 0; step < tokens.size(); ++step) {
         std::memcpy(token->contents(), &tokens[step], sizeof(std::uint32_t));
+        // note(johnkimec): hashed on the CPU as llama.cpp does. it needs only the token ids, which
+        // the CPU has before the step starts.
+        const auto rows = ple_rows(ple_hash, std::span(tokens).first(step + 1));
+        std::memcpy(ple_row_ids->contents(), rows.data(), sizeof(rows));
         // note(johnkimec): conv_state_at-0 is the window before this token, and the conv kernel
         // moves it on in place, so the dump copy is taken before the run.
         std::memcpy(conv_state_at.data(), conv_state->contents(),
@@ -769,6 +881,7 @@ int run_bringup(int argc, char **argv) {
         }
         dump.step(static_cast<int>(step));
         dump.write("model.input_embed", data(x), {kEmbd});
+        dump.write("ple_embd", data(ple_embd), {kPleEmbd});
         // note(johnkimec): hc_init is x copied into the 4 streams. l_last-0 has overwritten
         // streams by now, so the copies are made again here.
         for (std::uint32_t h = 0; h < kStreams; ++h) {
