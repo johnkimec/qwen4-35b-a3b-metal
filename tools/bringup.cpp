@@ -5,11 +5,10 @@
 //   uv run python reference/compare_dump.py out/tiny refs/tiny-metal
 //
 // Feeds the same input tokens as the reference (the prompt, then the generated tokens, from
-// refs/tiny-metal/manifest.json), one per step. Today it runs the embedding and layer 0 up to the
-// FFN's input: the attention blend (build_hc_mix in llama.cpp's src/models/qwen4exp.cpp), the
-// whole DeltaNet block (build_layer_attn_linear), its hc_combine back into the streams, and the
-// FFN blend (build_hc_mix again), the FFN's shared expert and the MoE router. All in one command
-// buffer per step.
+// refs/tiny-metal/manifest.json), one per step. Today it runs the embedding and all of
+// layer 0: the attention blend (build_hc_mix in llama.cpp's src/models/qwen4exp.cpp), the DeltaNet
+// block (build_layer_attn_linear), its hc_combine into the streams, the FFN blend (build_hc_mix
+// again), the MoE FFN (build_layer_ffn) and its hc_combine. All in one command buffer per step.
 // Each new kernel adds its stage here, with its output dumped under llama.cpp's name.
 
 #include "dump.h"
@@ -57,6 +56,7 @@ constexpr std::uint32_t kQk = 2 * kQ;               // q, then k, 4096 floats
 constexpr std::uint32_t kState = kVHeads * kHeadDim * kHeadDim; // 128 x 128 per v head, 2 MB
 constexpr std::uint32_t kShexpFf = 512;   // qwen4exp.expert_shared_feed_forward_length
 constexpr std::uint32_t kExperts = 16;    // qwen4exp.expert_count
+constexpr std::uint32_t kExpertFf = 512;  // qwen4exp.expert_feed_forward_length
 constexpr std::uint32_t kExpertsUsed = 8; // qwen4exp.expert_used_count
 // note(johnkimec): qwen4exp never sets expert_weights_norm_eps or expert_weights_scale, so
 // build_moe_ffn (src/llama-graph.cpp) clamps the chosen weights' sum to the smallest normal f16 and
@@ -127,14 +127,34 @@ struct RouterArgs {
     std::uint32_t n_used;
     float min_sum;
 };
+// note(johnkimec): moe_router reads 32 lanes x 4 logits, so more than 128 experts would be cut to
+// the first 128 without an error. its list of chosen experts holds 16.
+static_assert(kExperts <= 128 && kExperts % 4 == 0);
+static_assert(kExpertsUsed <= 16);
 
-// The tensor called name, checked to be type with ne[0] = in and ne[1] = out. Throws if not.
+// Same layout as ExpertArgs in q4k_matvec.metal.
+struct ExpertArgs {
+    std::uint32_t n_in;
+    std::uint32_t n_rows;
+    std::uint32_t x_stride;
+    std::uint32_t expert_bytes;
+};
+
+// Same layout as CombineArgs in ffn.metal.
+struct CombineArgs {
+    std::uint32_t n_embd;
+    std::uint32_t n_used;
+};
+
+// The tensor called name, checked to be type with ne[0] = in, ne[1] = out and ne[2] = mats (the
+// experts of a 3D tensor, else 1). Throws if not.
 const Tensor &need(const File &f, const std::string &name, qwen4::gguf::Type type, std::uint64_t in,
-                   std::uint64_t out) {
+                   std::uint64_t out, std::uint64_t mats = 1) {
     const Tensor *t = f.find(name);
-    if (t == nullptr || t->type != type || t->ne[0] != in || t->ne[1] != out || t->ne[2] != 1) {
+    if (t == nullptr || t->type != type || t->ne[0] != in || t->ne[1] != out || t->ne[2] != mats) {
         throw std::runtime_error(name + " is not " + std::string(qwen4::gguf::type_name(type)) +
-                                 " [" + std::to_string(in) + ", " + std::to_string(out) + "]");
+                                 " [" + std::to_string(in) + ", " + std::to_string(out) + ", " +
+                                 std::to_string(mats) + "]");
     }
     return *t;
 }
@@ -314,6 +334,7 @@ int run_bringup(int argc, char **argv) {
         f.get_uint("qwen4exp.ssm.inner_size") != kInner ||
         f.get_uint("qwen4exp.ssm.conv_kernel") != kConvTaps ||
         f.get_uint("qwen4exp.expert_shared_feed_forward_length") != kShexpFf ||
+        f.get_uint("qwen4exp.expert_feed_forward_length") != kExpertFf ||
         f.get_uint("qwen4exp.expert_count") != kExperts ||
         f.get_uint("qwen4exp.expert_used_count") != kExpertsUsed) {
         return qwen4::die("not a qwen4exp model with the expected widths");
@@ -352,6 +373,12 @@ int run_bringup(int argc, char **argv) {
         need(f, "blk.0.ffn_down_shexp.weight", Type::Q8_0, kShexpFf, kEmbd);
     const Tensor &shexp_inp_w = need(f, "blk.0.ffn_gate_inp_shexp.weight", Type::F32, kEmbd, 1);
     const Tensor &router_w = need(f, "blk.0.ffn_gate_inp.weight", Type::F32, kEmbd, kExperts);
+    const Tensor &exp_gate_w =
+        need(f, "blk.0.ffn_gate_exps.weight", Type::Q4_K, kEmbd, kExpertFf, kExperts);
+    const Tensor &exp_up_w =
+        need(f, "blk.0.ffn_up_exps.weight", Type::Q4_K, kEmbd, kExpertFf, kExperts);
+    const Tensor &exp_down_w =
+        need(f, "blk.0.ffn_down_exps.weight", Type::Q4_K, kExpertFf, kEmbd, kExperts);
 
     // Layer 0's DeltaNet. attn_qkv_gate holds the q, k and v rows, then the z rows. ssm_beta_alpha
     // holds one beta row per v head, then one alpha row per v head.
@@ -397,10 +424,14 @@ int run_bringup(int argc, char **argv) {
         qwen4::make_pipeline(device, "f32_matvec.metal", "f32_matvec");
     MTL::ComputePipelineState *shexp_gate = qwen4::make_pipeline(device, "ffn.metal", "shexp_gate");
     MTL::ComputePipelineState *moe_router = qwen4::make_pipeline(device, "ffn.metal", "moe_router");
+    MTL::ComputePipelineState *expert_matvec =
+        qwen4::make_pipeline(device, "q4k_matvec.metal", "q4k_matvec_id");
+    MTL::ComputePipelineState *moe_combine =
+        qwen4::make_pipeline(device, "ffn.metal", "moe_combine");
     const std::vector<MTL::ComputePipelineState *> pipelines{
-        embed,   rms_norm,    mul,        scale,      silu,          matvec,
-        hc_pre,  bf16_matvec, gdn_gates,  gdn_conv,   gdn_recurrent, gdn_out_gate,
-        hc_post, swiglu,      f32_matvec, shexp_gate, moe_router};
+        embed,       rms_norm,   mul,        scale,         silu,         matvec,  hc_pre,
+        bf16_matvec, gdn_gates,  gdn_conv,   gdn_recurrent, gdn_out_gate, hc_post, swiglu,
+        f32_matvec,  shexp_gate, moe_router, expert_matvec, moe_combine};
     if (std::ranges::find(pipelines, nullptr) != pipelines.end()) {
         return 1;
     }
@@ -436,10 +467,9 @@ int run_bringup(int argc, char **argv) {
     MTL::Buffer *attn_norm = floats(kInner);
     MTL::Buffer *final_out = floats(kInner);
     MTL::Buffer *block_out = floats(kEmbd);
-    // note(johnkimec): not streams in place, so hc_init still dumps the input. llama.cpp's stream
-    // tensors per layer are hc_combine-N after the attention block and l_last-N after the FFN (the
-    // FFN's own hc_combine is renamed l_last by build_cvec), so two buffers alternating per block
-    // fit, with hc_init dumped from x once l_last-0 overwrites streams.
+    // note(johnkimec): two buffers for the streams, alternating per block. the attention block
+    // reads streams and writes combined (hc_combine-0), the FFN reads combined and writes streams
+    // (l_last-0, which is what build_cvec renames the FFN's own hc_combine to).
     MTL::Buffer *combined = floats(kHc);
     MTL::Buffer *sh_gate = floats(kShexpFf);
     MTL::Buffer *sh_up = floats(kShexpFf);
@@ -452,6 +482,14 @@ int run_bringup(int argc, char **argv) {
     MTL::Buffer *expert_ids = floats(kExpertsUsed); // uint32 expert numbers, best first
     // The chosen probs, their sum, the clamped sum, then the chosen probs over the clamped sum.
     MTL::Buffer *expert_w = floats((2 * kExpertsUsed) + 2);
+    // One row per chosen expert, best first.
+    MTL::Buffer *exp_gate = floats(kExpertsUsed * kExpertFf);
+    MTL::Buffer *exp_up = floats(kExpertsUsed * kExpertFf);
+    MTL::Buffer *exp_swiglu = floats(kExpertsUsed * kExpertFf);
+    MTL::Buffer *exp_down = floats(kExpertsUsed * kEmbd);
+    MTL::Buffer *exp_weighted = floats(kExpertsUsed * kEmbd);
+    MTL::Buffer *moe_out = floats(kEmbd);
+    MTL::Buffer *ffn_out = floats(kEmbd);
     const std::vector<MTL::Buffer *> buffers{weights,
                                              token,
                                              x,
@@ -492,7 +530,14 @@ int run_bringup(int argc, char **argv) {
                                              router_logits,
                                              router_probs,
                                              expert_ids,
-                                             expert_w};
+                                             expert_w,
+                                             exp_gate,
+                                             exp_up,
+                                             exp_swiglu,
+                                             exp_down,
+                                             exp_weighted,
+                                             moe_out,
+                                             ffn_out};
     if (std::ranges::find(buffers, nullptr) != buffers.end()) {
         return qwen4::die("buffer allocation failed");
     }
@@ -517,6 +562,24 @@ int run_bringup(int argc, char **argv) {
     const EltArgs swiglu_args{kShexpFf, 0.0F};
     const EltArgs shexp_gate_args{kEmbd, 0.0F};
     const RouterArgs router_args{kExperts, kExpertsUsed, kMinWeightSum};
+    const EltArgs exp_swiglu_args{kExpertsUsed * kExpertFf, 0.0F};
+    const CombineArgs combine_args{kEmbd, kExpertsUsed};
+    // y[s] = W[expert_ids[s]] x[s] for the 8 chosen experts, x_stride floats between slots' x.
+    const auto encode_experts = [&](MTL::ComputeCommandEncoder *enc, const Tensor &w,
+                                    MTL::Buffer *in, MTL::Buffer *out, std::uint32_t x_stride) {
+        const ExpertArgs args{static_cast<std::uint32_t>(w.ne[0]),
+                              static_cast<std::uint32_t>(w.ne[1]), x_stride,
+                              static_cast<std::uint32_t>(w.nbytes / w.ne[2])};
+        enc->setComputePipelineState(expert_matvec);
+        enc->setBuffer(weights, w.offset, 0);
+        enc->setBuffer(in, 0, 1);
+        enc->setBuffer(out, 0, 2);
+        enc->setBuffer(expert_ids, 0, 3);
+        enc->setBytes(&args, sizeof(args), 4);
+        enc->dispatchThreadgroups(
+            MTL::Size((args.n_rows + kSimdGroups - 1) / kSimdGroups, kExpertsUsed, 1),
+            MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
+    };
     const qwen4::Encode encode = [&](MTL::ComputeCommandEncoder *enc) {
         // Embedding: x, and the streams as 4 copies of it (hc_init).
         enc->setComputePipelineState(embed);
@@ -653,12 +716,46 @@ int run_bringup(int argc, char **argv) {
         enc->setBuffer(expert_w, 0, 3);
         enc->setBytes(&router_args, sizeof(router_args), 4);
         enc->dispatchThreads(MTL::Size(kSimdWidth, 1, 1), MTL::Size(kSimdWidth, 1, 1));
+
+        // The 8 chosen experts: ffn_moe_gate-0 and ffn_moe_up-0 (2048 -> 512, all on
+        // hc_mixed-0.1), ffn_moe_swiglu-0, ffn_moe_down-0 (512 -> 2048, each on its own swiglu).
+        encode_experts(enc, exp_gate_w, ffn_mix.mixed, exp_gate, 0);
+        encode_experts(enc, exp_up_w, ffn_mix.mixed, exp_up, 0);
+        enc->setComputePipelineState(swiglu);
+        enc->setBuffer(exp_gate, 0, 0);
+        enc->setBuffer(exp_up, 0, 1);
+        enc->setBuffer(exp_swiglu, 0, 2);
+        enc->setBytes(&exp_swiglu_args, sizeof(exp_swiglu_args), 3);
+        dispatch_elementwise(enc, kExpertsUsed * kExpertFf);
+        encode_experts(enc, exp_down_w, exp_swiglu, exp_down, kExpertFf);
+
+        // ffn_moe_weighted-0, ffn_moe_out-0, and ffn_out-0 with the shared expert added.
+        enc->setComputePipelineState(moe_combine);
+        enc->setBuffer(exp_down, 0, 0);
+        enc->setBuffer(expert_w, std::size_t{kExpertsUsed + 2} * sizeof(float), 1);
+        enc->setBuffer(sh_gated, 0, 2);
+        enc->setBuffer(exp_weighted, 0, 3);
+        enc->setBuffer(moe_out, 0, 4);
+        enc->setBuffer(ffn_out, 0, 5);
+        enc->setBytes(&combine_args, sizeof(combine_args), 6);
+        dispatch_elementwise(enc, kEmbd);
+
+        // l_last-0: the FFN output added into each stream, weighted by hc_inject-0.1. Back into
+        // streams, the input of layer 1.
+        enc->setComputePipelineState(hc_post);
+        enc->setBuffer(combined, 0, 0);
+        enc->setBuffer(ffn_out, 0, 1);
+        enc->setBuffer(ffn_mix.lo_inject, std::size_t{kLowRank} * sizeof(float), 2);
+        enc->setBuffer(streams, 0, 3);
+        enc->setBytes(&post_args, sizeof(post_args), 4);
+        dispatch_elementwise(enc, kHc);
     };
 
     const auto data = [](MTL::Buffer *b) { return static_cast<const float *>(b->contents()); };
     qwen4::Dump dump(argv[3]);
     std::vector<float> conv_state_at(std::size_t{kQkv} * kConvState);
     std::vector<float> state_predelta(kState);
+    std::vector<float> hc_init(kHc);
     for (std::size_t step = 0; step < tokens.size(); ++step) {
         std::memcpy(token->contents(), &tokens[step], sizeof(std::uint32_t));
         // note(johnkimec): conv_state_at-0 is the window before this token, and the conv kernel
@@ -672,7 +769,12 @@ int run_bringup(int argc, char **argv) {
         }
         dump.step(static_cast<int>(step));
         dump.write("model.input_embed", data(x), {kEmbd});
-        dump.write("hc_init", data(streams), {kStreams, kEmbd});
+        // note(johnkimec): hc_init is x copied into the 4 streams. l_last-0 has overwritten
+        // streams by now, so the copies are made again here.
+        for (std::uint32_t h = 0; h < kStreams; ++h) {
+            std::memcpy(&hc_init[std::size_t{h} * kEmbd], x->contents(), kEmbd * sizeof(float));
+        }
+        dump.write("hc_init", hc_init.data(), {kStreams, kEmbd});
         dump_hc_mix(dump, attn_mix);
         dump.write(qwen4::layer_name("linear_attn_qkvz", 0), data(qkvz), {kQkvz});
         dump.write(qwen4::layer_name("linear_attn_qkv_mixed", 0), data(qkvz), {kQkv});
@@ -709,6 +811,14 @@ int run_bringup(int argc, char **argv) {
                    data(expert_w) + kExpertsUsed + 1, {1});
         dump.write(qwen4::layer_name("ffn_moe_weights_norm", 0), data(expert_w) + kExpertsUsed + 2,
                    {kExpertsUsed});
+        dump.write(qwen4::layer_name("ffn_moe_gate", 0), data(exp_gate), {kExpertsUsed, kExpertFf});
+        dump.write(qwen4::layer_name("ffn_moe_up", 0), data(exp_up), {kExpertsUsed, kExpertFf});
+        dump.write(qwen4::layer_name("ffn_moe_swiglu", 0), data(exp_swiglu),
+                   {kExpertsUsed, kExpertFf});
+        dump.write(qwen4::layer_name("ffn_moe_down", 0), data(exp_down), {kExpertsUsed, kEmbd});
+        dump.write(qwen4::layer_name("ffn_moe_weighted", 0), data(exp_weighted),
+                   {kExpertsUsed, kEmbd});
+        dump.write(qwen4::layer_name("ffn_moe_out", 0), data(moe_out), {kEmbd});
         dump.write(qwen4::layer_name("ffn_gate", 0), data(sh_gate), {kShexpFf});
         dump.write(qwen4::layer_name("ffn_up", 0), data(sh_up), {kShexpFf});
         dump.write(qwen4::layer_name("ffn_swiglu", 0), data(sh_swiglu), {kShexpFf});
@@ -716,6 +826,8 @@ int run_bringup(int argc, char **argv) {
         dump.write(qwen4::layer_name("shared_expert_gate", 0), data(sh_inp), {1});
         dump.write(qwen4::layer_name("shared_expert_gate_sigmoid", 0), data(sh_inp) + 1, {1});
         dump.write(qwen4::layer_name("ffn_shexp_gated", 0), data(sh_gated), {kEmbd});
+        dump.write(qwen4::layer_name("ffn_out", 0), data(ffn_out), {kEmbd});
+        dump.write(qwen4::layer_name("l_last", 0), data(streams), {kStreams, kEmbd});
         dump.write(qwen4::layer_name("new_state", 0), data(gdn_state),
                    {kVHeads, kHeadDim, kHeadDim});
     }

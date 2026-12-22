@@ -96,3 +96,35 @@ kernel void moe_router(device const float4* logits [[buffer(0)]],
         weights[a.n_used + 2 + r] = weights[r] / clamped;
     }
 }
+
+// Same layout as CombineArgs in tools/bringup.cpp.
+struct CombineArgs {
+    uint n_embd; // numbers per expert output
+    uint n_used; // experts chosen per token
+};
+
+// The routed experts' outputs mixed by their weights, then the shared expert added. One thread per
+// number i: weighted[s][i] = down[s][i] x w[s], moe_out[i] = the weighted sum over s in slot order,
+// ffn_out[i] = moe_out[i] + shexp[i].
+// note(johnkimec): slot order, as llama.cpp adds ffn_moe_weighted's views one by one
+// (build_moe_ffn in src/llama-graph.cpp), so the float sums round the same way.
+kernel void moe_combine(device const float* down [[buffer(0)]],
+                        device const float* w    [[buffer(1)]],
+                        device const float* shexp [[buffer(2)]],
+                        device float* weighted   [[buffer(3)]],
+                        device float* moe_out    [[buffer(4)]],
+                        device float* ffn_out    [[buffer(5)]],
+                        constant CombineArgs& a  [[buffer(6)]],
+                        uint i [[thread_position_in_grid]]) {
+    if (i >= a.n_embd) {
+        return;
+    }
+    float sum = 0.0f;
+    for (uint s = 0; s < a.n_used; ++s) {
+        const float v = down[s * a.n_embd + i] * w[s];
+        weighted[s * a.n_embd + i] = v;
+        sum = s == 0 ? v : sum + v;
+    }
+    moe_out[i] = sum;
+    ffn_out[i] = sum + shexp[i];
+}

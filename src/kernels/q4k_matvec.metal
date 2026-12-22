@@ -28,6 +28,37 @@ static inline uint2 scale_min(device const uchar* s, uint j) {
     return uint2((s[j + 4] & 0xFu) | ((s[j - 4] >> 6) << 4), (s[j + 4] >> 4) | ((s[j] >> 6) << 4));
 }
 
+// One part (64 weights, a quarter of block b) dotted with its 64 values of x, given as lo (x for
+// weights 0-31), hi (32-63) and their sums x_lo and x_hi.
+// note(johnkimec): byte l holds weight l in its low nibble and weight l + 32 in its high nibble.
+// word k of the 8 covers bytes 4k to 4k + 3, so its low nibbles pair with lo[k] and its high
+// nibbles with hi[k]. sum q * x and x separately, so each sub-block's scale and min apply once,
+// since sum((d sc q - dmin m) x) = d sc sum(q x) - dmin m sum(x).
+static inline float q4k_part(device const block_q4_K& b, uint part, thread const float4* lo,
+                             thread const float4* hi, float x_lo, float x_hi) {
+    const uint2 sm_lo = scale_min(b.scales, 2 * part);     // weights 0-31 of the part
+    const uint2 sm_hi = scale_min(b.scales, 2 * part + 1); // weights 32-63
+    device const uint4* q = (device const uint4*)(b.qs + 32 * part);
+    float qx_lo = 0.0f;
+    float qx_hi = 0.0f;
+    for (uint k = 0; k < 2; ++k) {
+        const uint4 v = q[k];
+        for (uint u = 0; u < 4; ++u) {
+            const uint word = v[u];
+            const float4 q_lo = float4(uint4(word & 0xFu, (word >> 8) & 0xFu, (word >> 16) & 0xFu,
+                                             (word >> 24) & 0xFu));
+            const float4 q_hi = float4(uint4((word >> 4) & 0xFu, (word >> 12) & 0xFu,
+                                             (word >> 20) & 0xFu, word >> 28));
+            qx_lo += dot(q_lo, lo[k * 4 + u]);
+            qx_hi += dot(q_hi, hi[k * 4 + u]);
+        }
+    }
+    const float d = float(b.d);
+    const float dmin = float(b.dmin);
+    return d * (float(sm_lo.x) * qx_lo + float(sm_hi.x) * qx_hi) -
+           dmin * (float(sm_lo.y) * x_lo + float(sm_hi.y) * x_hi);
+}
+
 // One SIMD group per R consecutive rows. A row of n_in weights is n_in / 256 blocks, each read as
 // 4 parts of 64 weights (32 bytes of qs), and the 32 lanes take the parts in turn.
 // note(johnkimec): a lane loads its part of x once and uses it for all R rows, so x is fetched
@@ -78,34 +109,7 @@ kernel void q4k_matvec(device const block_q4_K* w [[buffer(0)]],
             if (row >= a.n_rows) {
                 break;
             }
-            device const block_q4_K& b = w[ulong(row) * nb + p / 4];
-            const uint2 sm_lo = scale_min(b.scales, 2 * part);     // weights 0-31 of the part
-            const uint2 sm_hi = scale_min(b.scales, 2 * part + 1); // weights 32-63
-            device const uint4* q = (device const uint4*)(b.qs + 32 * part);
-
-            // note(johnkimec): byte l holds weight l in its low nibble and weight l + 32 in its
-            // high nibble. word k of the 8 covers bytes 4k to 4k + 3, so its low nibbles pair
-            // with lo[k] and its high nibbles with hi[k]. sum q * x and x separately, so each
-            // sub-block's scale and min apply once, since
-            // sum((d sc q - dmin m) x) = d sc sum(q x) - dmin m sum(x).
-            float qx_lo = 0.0f;
-            float qx_hi = 0.0f;
-            for (uint k = 0; k < 2; ++k) {
-                const uint4 v = q[k];
-                for (uint u = 0; u < 4; ++u) {
-                    const uint word = v[u];
-                    const float4 q_lo = float4(uint4(word & 0xFu, (word >> 8) & 0xFu,
-                                                     (word >> 16) & 0xFu, (word >> 24) & 0xFu));
-                    const float4 q_hi = float4(uint4((word >> 4) & 0xFu, (word >> 12) & 0xFu,
-                                                     (word >> 20) & 0xFu, word >> 28));
-                    qx_lo += dot(q_lo, lo[k * 4 + u]);
-                    qx_hi += dot(q_hi, hi[k * 4 + u]);
-                }
-            }
-            const float d = float(b.d);
-            const float dmin = float(b.dmin);
-            acc[r] += d * (float(sm_lo.x) * qx_lo + float(sm_hi.x) * qx_hi) -
-                      dmin * (float(sm_lo.y) * x_lo + float(sm_hi.y) * x_hi);
+            acc[r] += q4k_part(w[ulong(row) * nb + p / 4], part, lo, hi, x_lo, x_hi);
         }
     }
     for (uint r = 0; r < R; ++r) {
@@ -113,6 +117,61 @@ kernel void q4k_matvec(device const block_q4_K* w [[buffer(0)]],
         if (lane == 0 && row0 + r < a.n_rows) {
             y[row0 + r] = total;
         }
+    }
+}
+
+// Same layout as ExpertArgs in tools/bringup.cpp.
+struct ExpertArgs {
+    uint n_in;         // weights per row, a multiple of 256
+    uint n_rows;       // rows of one expert
+    uint x_stride;     // floats between one slot's x and the next, 0 when all slots share x
+    uint expert_bytes; // bytes of one expert's matrix in the 3D tensor
+};
+
+// Routed experts, y[s] = W[ids[s]] x[s] for slot s, one slot per threadgroup row of the grid. w is
+// the whole 3D expert tensor [n_in, n_rows, experts], and the kernel finds expert ids[s] in it, so
+// the host never reads the router's choice. x is fp32, y is n_rows floats per slot.
+// note(johnkimec): R = 1, one SIMD group per row, like q4k_matvec_r1_f32 (CONVENTIONS.md, matvec
+// shape). llama.cpp's Metal backend runs kernel_mul_mv_id_q4_K_f32 here, which also keeps x in
+// fp32 (mul_mv.metal, kernel_mul_mv_q4_K_f32_impl).
+kernel void q4k_matvec_id(device const char* w     [[buffer(0)]],
+                          device const float4* x   [[buffer(1)]],
+                          device float* y          [[buffer(2)]],
+                          device const uint* ids   [[buffer(3)]],
+                          constant ExpertArgs& a   [[buffer(4)]],
+                          uint2 group [[threadgroup_position_in_grid]],
+                          uint sg     [[simdgroup_index_in_threadgroup]],
+                          uint n_sg   [[simdgroups_per_threadgroup]],
+                          uint lane   [[thread_index_in_simdgroup]]) {
+    const uint row = group.x * n_sg + sg;
+    const uint slot = group.y;
+    if (row >= a.n_rows) {
+        return;
+    }
+    device const block_q4_K* we =
+        (device const block_q4_K*)(w + ulong(ids[slot]) * a.expert_bytes);
+    device const float4* xs4 = x + (slot * a.x_stride) / 4;
+    const uint nb = a.n_in / 256;
+
+    float acc = 0.0f;
+    for (uint p = lane; p < nb * 4; p += 32) {
+        const uint part = p % 4;
+        float4 lo[8];
+        float4 hi[8];
+        float x_lo = 0.0f;
+        float x_hi = 0.0f;
+        device const float4* xs = xs4 + ((p / 4) * 256 + part * 64) / 4;
+        for (uint k = 0; k < 8; ++k) {
+            lo[k] = xs[k];
+            hi[k] = xs[k + 8];
+            x_lo += lo[k].x + lo[k].y + lo[k].z + lo[k].w;
+            x_hi += hi[k].x + hi[k].y + hi[k].z + hi[k].w;
+        }
+        acc += q4k_part(we[ulong(row) * nb + p / 4], part, lo, hi, x_lo, x_hi);
+    }
+    const float total = simd_sum(acc);
+    if (lane == 0) {
+        y[slot * a.n_rows + row] = total;
     }
 }
 
