@@ -6,12 +6,11 @@
 //
 // Feeds the same input tokens as the reference (the prompt, then the generated tokens, from
 // refs/tiny-metal/manifest.json), one per step. Today it runs the embedding, the n-gram embedding
-// (build_inp_ple), all of layer 0 and the start of layer 1. Layer 0 is the attention blend
-// (build_hc_mix in llama.cpp's src/models/qwen4exp.cpp), the DeltaNet block
-// (build_layer_attn_linear), its hc_combine into the streams, the FFN blend (build_hc_mix again),
-// the MoE FFN (build_layer_ffn) and its hc_combine. Layer 1 has PLE (build_ple) so far. All in one
-// command buffer per step. Each new kernel adds its stage here, with its output dumped under
-// llama.cpp's name.
+// (build_inp_ple) and layers 0 and 1. A layer is the attention blend (build_hc_mix in llama.cpp's
+// src/models/qwen4exp.cpp), the DeltaNet block (build_layer_attn_linear), its hc_combine into the
+// streams, the FFN blend (build_hc_mix again), the MoE FFN (build_layer_ffn) and its hc_combine.
+// Layer 1 starts with PLE (build_ple), which adds to its input streams. All in one command buffer
+// per step. Each new kernel adds its stage here, with its output dumped under llama.cpp's name.
 
 #include "dump.h"
 #include "gguf.h"
@@ -1030,6 +1029,7 @@ int run_bringup(int argc, char **argv) {
     // note(johnkimec): the streams with PLE added, layer 1's input. its own buffer, since l_last-0
     // is dumped after the whole step has run.
     MTL::Buffer *ple_streams = floats(kHc);
+    DeltaNetLayer layer1 = make_layer(f, 1, floats);
     if (std::ranges::find(buffers, nullptr) != buffers.end()) {
         return qwen4::die("buffer allocation failed");
     }
@@ -1105,6 +1105,8 @@ int run_bringup(int argc, char **argv) {
         enc->setBuffer(ple_streams, 0, 6);
         enc->setBytes(&ple_conv_args, sizeof(ple_conv_args), 7);
         dispatch_elementwise(enc, kHc);
+
+        encode_layer(enc, p, weights, layer1, ple_streams, eps);
     };
 
     qwen4::Dump dump(argv[3]);
@@ -1117,6 +1119,7 @@ int run_bringup(int argc, char **argv) {
         std::memcpy(ple_row_ids->contents(), rows.data(), sizeof(rows));
         // The states before this token, for the dump.
         copy_states(layer0);
+        copy_states(layer1);
         std::memcpy(ple_state_at.data(), ple_hist->contents(), ple_state_at.size() * sizeof(float));
         if (qwen4::run(queue, encode) < 0) {
             return 1;
@@ -1135,6 +1138,7 @@ int run_bringup(int argc, char **argv) {
                    {kHc, kPleHist});
         dump.write(qwen4::layer_name("ple_conv_out", kPleLayer), data(ple_conv_out),
                    {kStreams, kEmbd});
+        dump_layer(dump, layer1);
     }
     std::printf("wrote %zu steps to %s\n", tokens.size(), argv[3]);
 
