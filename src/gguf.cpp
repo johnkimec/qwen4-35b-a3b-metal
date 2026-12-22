@@ -1,6 +1,7 @@
 #include "gguf.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <numeric>
@@ -431,6 +432,72 @@ std::optional<std::vector<std::uint64_t>> File::get_uints(const std::string &key
         }
     }
     return out;
+}
+
+std::optional<std::vector<bool>> File::get_bools(const std::string &key) const {
+    const auto it = kv.find(key);
+    const auto *a = it == kv.end() ? nullptr : std::get_if<Array>(&it->second);
+    if (a == nullptr || static_cast<VT>(a->elem_type) != VT::BOOL) {
+        return std::nullopt;
+    }
+    Reader r(map);
+    r.skip(a->offset);
+    std::vector<bool> out;
+    out.reserve(a->count);
+    for (std::uint64_t i = 0; i < a->count; ++i) {
+        out.push_back(r.get<std::uint8_t>() != 0);
+    }
+    return out;
+}
+
+Model Model::open(const std::string &path) {
+    Model m;
+    m.shards.push_back(File::open(path));
+    const std::uint64_t count = m.meta().get_uint("split.count").value_or(1);
+    if (count <= 1) {
+        return m;
+    }
+    // "-00001-of-00003.gguf", as llama_split_path writes it.
+    const auto suffix = [count](std::uint64_t i) {
+        char text[48];
+        std::snprintf(text, sizeof(text), "-%05llu-of-%05llu.gguf",
+                      static_cast<unsigned long long>(i + 1),
+                      static_cast<unsigned long long>(count));
+        return std::string(text);
+    };
+    if (!path.ends_with(suffix(0))) {
+        throw std::runtime_error(path + ": is split, so give the first shard, *" + suffix(0));
+    }
+    const std::string base = path.substr(0, path.size() - suffix(0).size());
+    for (std::uint64_t i = 1; i < count; ++i) {
+        m.shards.push_back(File::open(base + suffix(i)));
+    }
+    std::uint64_t n_tensors = 0;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        File &f = m.shards[i];
+        if (f.get_uint("split.no") != i || f.get_uint("split.count") != count) {
+            throw std::runtime_error(f.path + ": is not shard " + std::to_string(i + 1) + " of " +
+                                     std::to_string(count));
+        }
+        for (Tensor &t : f.tensors) {
+            t.shard = i;
+        }
+        n_tensors += f.tensors.size();
+    }
+    if (m.meta().get_uint("split.tensors.count") != n_tensors) {
+        throw std::runtime_error(path + ": the shards hold " + std::to_string(n_tensors) +
+                                 " tensors, not split.tensors.count");
+    }
+    return m;
+}
+
+const Tensor *Model::find(std::string_view name) const {
+    for (const File &f : shards) {
+        if (const Tensor *t = f.find(name)) {
+            return t;
+        }
+    }
+    return nullptr;
 }
 
 } // namespace qwen4::gguf

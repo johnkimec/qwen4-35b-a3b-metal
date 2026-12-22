@@ -25,10 +25,10 @@ kernel void shexp_gate(device const float* x [[buffer(0)]],
     }
 }
 
-// Same layout as RouterArgs in tools/bringup.cpp.
+// Same layout as RouterArgs in tools/bringup.cpp and tests/moe_router.cpp.
 struct RouterArgs {
-    uint n_expert;  // router logits, a multiple of 4, at most 128
-    uint n_used;    // experts chosen per token, at most 16
+    uint n_expert;  // router logits, a multiple of 4, at most 256
+    uint n_used;    // experts chosen per token
     float min_sum;  // the chosen weights' sum is clamped to at least this
 };
 
@@ -36,58 +36,78 @@ struct RouterArgs {
 // probs = softmax(logits), then the n_used largest probs in falling order. ids gets the expert
 // numbers and weights gets, packed, the chosen probs, their sum, the clamped sum, and the probs
 // divided by the clamped sum.
-// note(johnkimec): the softmax follows llama.cpp's Metal kernel_soft_max_4 (softmax.metal) with
-// 32 threads, so lane l takes logits 4l to 4l + 3, and the sum adds each lane's 4 exps in order,
-// then simd_sum. The sum of the chosen probs is in rank order, as kernel_sum_rows_short does.
-// note(johnkimec): equal probs go lower expert number first. Metal's bitonic argsort does not
-// promise an order for ties.
+// Lane l holds logits 4l to 4l + 3, and 128 + 4l to 128 + 4l + 3 when there are more than 128.
+// note(johnkimec): the softmax follows llama.cpp's Metal kernel_soft_max_4 (softmax.metal), which
+// runs 32 threads for up to 128 logits and 64 for 256. each thread adds its 4 exps in order, then
+// comes a simd_sum per 128 logits, then the sum of those. The sum of the chosen probs is in rank
+// order, as kernel_sum_rows_short does.
+// note(johnkimec): equal probs go lower expert number first, as in llama.cpp's fused router
+// (kernel_topk_moe_f32). Metal's bitonic argsort does not promise an order for ties.
 kernel void moe_router(device const float4* logits [[buffer(0)]],
                        device float4* probs        [[buffer(1)]],
                        device uint* ids            [[buffer(2)]],
                        device float* weights       [[buffer(3)]],
                        constant RouterArgs& a      [[buffer(4)]],
                        uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint kParts = 2; // float4s per lane
     const uint n4 = a.n_expert / 4;
-    const float4 l4 = lane < n4 ? logits[lane] : float4(-INFINITY);
-    const float max_val = simd_max(max(max(l4[0], l4[1]), max(l4[2], l4[3])));
-    const float4 e4 = lane < n4 ? exp(l4 - max_val) : float4(0.0f);
-    const float sum = simd_sum(e4[0] + e4[1] + e4[2] + e4[3]);
-    const float4 p4 = e4 * (1.0f / sum);
-    if (lane < n4) {
-        probs[lane] = p4;
+
+    float top = -FLT_MAX;
+    for (uint j = 0; j < kParts; ++j) {
+        const uint g = lane + 32 * j;
+        if (g < n4) {
+            const float4 l4 = logits[g];
+            top = max(top, max(max(l4[0], l4[1]), max(l4[2], l4[3])));
+        }
+    }
+    top = simd_max(top);
+
+    float4 p4[kParts];
+    float sum = 0.0f;
+    for (uint j = 0; j < kParts; ++j) {
+        const uint g = lane + 32 * j;
+        p4[j] = g < n4 ? exp(logits[g] - top) : float4(0.0f);
+        const float part = simd_sum(p4[j][0] + p4[j][1] + p4[j][2] + p4[j][3]);
+        sum = j == 0 ? part : sum + part;
+    }
+    const float inv_sum = 1.0f / sum;
+    for (uint j = 0; j < kParts; ++j) {
+        const uint g = lane + 32 * j;
+        if (g < n4) {
+            p4[j] *= inv_sum;
+            probs[g] = p4[j];
+        } else {
+            p4[j] = float4(-1.0f); // below every prob, so never picked
+        }
     }
 
-    // Every lane gathers all probs. Lane 0 picks and writes.
-    float p[128];
-    for (uint j = 0; j < n4; ++j) {
-        const float4 q = simd_shuffle(p4, ushort(j));
-        p[4 * j] = q[0];
-        p[4 * j + 1] = q[1];
-        p[4 * j + 2] = q[2];
-        p[4 * j + 3] = q[3];
+    // One expert per round. Each lane offers its best, the SIMD group takes the largest, and the
+    // lane that held it takes it out.
+    float w_sum = 0.0f;
+    for (uint r = 0; r < a.n_used; ++r) {
+        uint mine = 4 * lane;
+        float mine_p = -1.0f;
+        for (uint j = 0; j < kParts; ++j) {
+            for (uint c = 0; c < 4; ++c) {
+                if (p4[j][c] > mine_p) {
+                    mine_p = p4[j][c];
+                    mine = 4 * (lane + 32 * j) + c;
+                }
+            }
+        }
+        const float best_p = simd_max(mine_p);
+        const uint best = simd_min(mine_p == best_p ? mine : UINT_MAX);
+        if (best / 4 % 32 == lane) {
+            p4[best / 128][best % 4] = -1.0f;
+        }
+        w_sum += best_p;
+        if (lane == 0) {
+            ids[r] = best;
+            weights[r] = best_p;
+        }
     }
     if (lane != 0) {
         return;
-    }
-    uint chosen[16];
-    float w_sum = 0.0f;
-    for (uint r = 0; r < a.n_used; ++r) {
-        uint best = 0;
-        float best_p = -INFINITY;
-        for (uint i = 0; i < a.n_expert; ++i) {
-            bool taken = false;
-            for (uint k = 0; k < r; ++k) {
-                taken = taken || chosen[k] == i;
-            }
-            if (!taken && p[i] > best_p) {
-                best = i;
-                best_p = p[i];
-            }
-        }
-        chosen[r] = best;
-        ids[r] = best;
-        weights[r] = best_p;
-        w_sum += best_p;
     }
     const float clamped = max(w_sum, a.min_sum);
     weights[a.n_used] = w_sum;

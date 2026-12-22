@@ -64,6 +64,7 @@ struct Tensor {
     std::array<std::uint64_t, 4> ne{1, 1, 1, 1}; // ne[0] is the contiguous (fastest) dim
     std::uint64_t offset = 0;                    // from the start of the file
     std::uint64_t nbytes = 0;
+    std::uint32_t shard = 0; // which file of a Model holds it
 };
 
 struct Array {
@@ -121,6 +122,21 @@ struct File {
     // The elements of an integer array. nullopt if key is missing, is not an integer array or holds
     // a negative number.
     [[nodiscard]] std::optional<std::vector<std::uint64_t>> get_uints(const std::string &key) const;
+    // The elements of a bool array. nullopt if key is missing or is not a bool array.
+    [[nodiscard]] std::optional<std::vector<bool>> get_bools(const std::string &key) const;
+};
+
+// A model in one file or split over several, as llama.cpp's gguf-split writes them. The metadata is
+// in the first shard, and each tensor is whole in one shard.
+struct Model {
+    std::vector<File> shards; // at least one
+
+    // path is the only file, or the first shard (<name>-00001-of-<count>.gguf), and the others are
+    // opened next to it. Throws std::runtime_error if one is missing or belongs to another split.
+    static Model open(const std::string &path);
+
+    [[nodiscard]] const File &meta() const { return shards.front(); }
+    [[nodiscard]] const Tensor *find(std::string_view name) const;
 };
 
 } // namespace qwen4::gguf

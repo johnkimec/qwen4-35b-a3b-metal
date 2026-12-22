@@ -3,7 +3,8 @@ BUILD_DIR := build/debug
 PYTHON_DIRS := src tests background
 
 .PHONY: check format-check lint typecheck build format lint-fix \
-	format-check-python format-check-cpp lint-python lint-cpp release clean hf-check tiny-check
+	format-check-python format-check-cpp lint-python lint-cpp release clean hf-check tiny-check \
+	router-check real-check
 
 check: format-check lint typecheck
 
@@ -89,3 +90,22 @@ tiny-check: release refs/tiny-metal-greedy/manifest.json
 	$(BRINGUP) $(TINY) refs/tiny-metal out/tiny-ref-f16 --ref-f16-inputs
 	$(UV) python reference/compare_dump.py out/tiny-ref-f16 refs/tiny-metal --all
 	$(BRINGUP) $(TINY) refs/tiny-metal-greedy out/tiny-greedy --generate
+
+router-check: release
+	$(UV) python tests/moe_router.py build/release/bin/moe_router
+
+REAL := models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+PROMPTS := prose code korean
+
+# The real model against llama.cpp on metal, 64 greedy tokens for each prompt in reference/prompts.
+# A missing reference is made first.
+# note(johnkimec): one recipe, so the programs run one after the other even with make -j. each
+# needs about 33 GB.
+real-check: release
+	@set -e; for p in $(PROMPTS); do \
+	  if [ ! -f refs/real-$$p/manifest.json ]; then \
+	    $(DUMP_LLAMA) -m $(REAL) -o refs/real-$$p -p "$$(cat reference/prompts/$$p.txt)" \
+	      -n 64 -ngl 99 --filter '^$$'; \
+	  fi; \
+	  $(BRINGUP) $(REAL) refs/real-$$p out/real-$$p --generate; \
+	done

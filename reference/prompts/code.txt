@@ -1,0 +1,8 @@
+Write a Python function that merges overlapping intervals.
+
+```python
+def merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Return the union of the intervals, sorted by start."""
+    if not intervals:
+        return []
+    ordered = sorted(intervals)
