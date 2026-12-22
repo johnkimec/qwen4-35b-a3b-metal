@@ -1,5 +1,5 @@
-// PLE, the n-gram embedding added at the start of layer 1 (build_inp_ple in llama.cpp's
-// src/models/qwen4exp.cpp).
+// PLE, the n-gram embedding added at the start of layer 1 (build_inp_ple and build_ple in
+// llama.cpp's src/models/qwen4exp.cpp).
 #include <metal_stdlib>
 using namespace metal;
 
@@ -34,4 +34,55 @@ kernel void ple_lookup(device const block_iq4_nl* table [[buffer(0)]],
     const uchar q = b.qs[j % 16];
     const uint code = j < 16 ? (q & 0xF) : (q >> 4);
     out[i] = float(b.d) * kLevels[code];
+}
+
+// Same layout as PleGateArgs in tools/bringup.cpp.
+struct PleGateArgs {
+    uint n_embd;   // numbers per stream
+    float scale;   // 1 / sqrt(n_embd)
+    float min_abs; // |s| is raised to at least this before the square root
+};
+
+// The PLE gate of each stream, then the value scaled by it. For stream h, s = dot(key[h],
+// query[h]) x scale, gate[h] = sigmoid(sign(s) x sqrt(|s|)), gated[h][i] = value[i] x gate[h].
+// One threadgroup per stream, at most 1024 threads. key and query hold the streams end to end,
+// normed already. value is one vector shared by all streams.
+kernel void ple_gate(device const float* key   [[buffer(0)]],
+                     device const float* query [[buffer(1)]],
+                     device const float* value [[buffer(2)]],
+                     device float* gate        [[buffer(3)]],
+                     device float* gated       [[buffer(4)]],
+                     constant PleGateArgs& a   [[buffer(5)]],
+                     uint h         [[threadgroup_position_in_grid]],
+                     uint tid       [[thread_index_in_threadgroup]],
+                     uint n_threads [[threads_per_threadgroup]],
+                     uint sg        [[simdgroup_index_in_threadgroup]],
+                     uint n_sg      [[simdgroups_per_threadgroup]],
+                     uint lane      [[thread_index_in_simdgroup]]) {
+    threadgroup float partial[32]; // one per SIMD group
+    const ulong first = ulong(h) * a.n_embd;
+
+    float sum = 0.0f;
+    for (uint i = tid; i < a.n_embd; i += n_threads) {
+        sum += key[first + i] * query[first + i];
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) {
+        partial[sg] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (uint k = 0; k < n_sg; ++k) {
+        total += partial[k];
+    }
+
+    const float s = total * a.scale;
+    const float root = sign(s) * sqrt(max(fabs(s), a.min_abs));
+    const float g = 1.0f / (1.0f + exp(-root));
+    if (tid == 0) {
+        gate[h] = g;
+    }
+    for (uint i = tid; i < a.n_embd; i += n_threads) {
+        gated[first + i] = value[i] * g;
+    }
 }

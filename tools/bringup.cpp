@@ -6,10 +6,11 @@
 //
 // Feeds the same input tokens as the reference (the prompt, then the generated tokens, from
 // refs/tiny-metal/manifest.json), one per step. Today it runs the embedding, the n-gram embedding
-// that layer 1 adds (build_inp_ple), and all of layer 0: the attention blend (build_hc_mix in
-// llama.cpp's src/models/qwen4exp.cpp), the DeltaNet block (build_layer_attn_linear), its
-// hc_combine into the streams, the FFN blend (build_hc_mix again), the MoE FFN (build_layer_ffn)
-// and its hc_combine. All in one command buffer per step. Each new kernel adds its stage here, with
+// (build_inp_ple), all of layer 0 and the start of layer 1. Layer 0 is the attention blend
+// (build_hc_mix in llama.cpp's src/models/qwen4exp.cpp), the DeltaNet block
+// (build_layer_attn_linear), its hc_combine into the streams, the FFN blend (build_hc_mix again),
+// the MoE FFN (build_layer_ffn) and its hc_combine. Layer 1 has the gate and gated value of PLE
+// (build_ple) so far. All in one command buffer per step. Each new kernel adds its stage here, with
 // its output dumped under llama.cpp's name.
 
 #include "dump.h"
@@ -66,11 +67,13 @@ constexpr std::uint32_t kExpertsUsed = 8; // qwen4exp.expert_used_count
 // does not scale them.
 constexpr float kMinWeightSum = 6.103515625e-5F;
 
+constexpr int kPleLayer = 1;              // the only entry of qwen4exp.ple.layers
 constexpr std::uint32_t kPleNgram = 3;    // qwen4exp.ple.ngram_size, tokens hashed together
 constexpr std::uint32_t kPlePerNgram = 8; // qwen4exp.ple.heads_per_ngram
 constexpr std::uint32_t kPleHeads = (kPleNgram - 1) * kPlePerNgram; // 8 for 2-grams, 8 for 3-grams
 constexpr std::uint32_t kPleHeadDim = 128;                  // embedding_length_per_layer_input
 constexpr std::uint32_t kPleEmbd = kPleHeads * kPleHeadDim; // 2048 floats
+constexpr float kPleMinAbs = 1e-6F; // clamp under the gate's square root, build_ple
 
 constexpr std::uint32_t kNormThreads = 256; // per stream, 8 numbers each
 constexpr std::uint32_t kEltThreads = 256;
@@ -158,6 +161,13 @@ struct CombineArgs {
 // Same layout as PleLookupArgs in ple.metal.
 struct PleLookupArgs {
     std::uint32_t head_dim;
+};
+
+// Same layout as PleGateArgs in ple.metal.
+struct PleGateArgs {
+    std::uint32_t n_embd;
+    float scale;
+    float min_abs;
 };
 
 // The constants of the PLE n-gram hash, from the GGUF's qwen4exp.ple keys. Head h owns vocab[h]
@@ -424,6 +434,9 @@ int run_bringup(int argc, char **argv) {
         f.get_uint("qwen4exp.embedding_length_per_layer_input") != kPleHeadDim) {
         return qwen4::die("not a qwen4exp model with the expected widths");
     }
+    if (f.get_uints("qwen4exp.ple.layers") != std::vector<std::uint64_t>{kPleLayer}) {
+        return qwen4::die("qwen4exp.ple.layers is not [1]");
+    }
     const std::optional<double> eps = f.get_float("qwen4exp.attention.layer_norm_rms_epsilon");
     if (!eps) {
         return qwen4::die("no qwen4exp.attention.layer_norm_rms_epsilon");
@@ -482,6 +495,11 @@ int run_bringup(int argc, char **argv) {
     const Tensor &conv_w = need(f, "blk.0.ssm_conv1d.weight", Type::F32, kConvTaps, kQkv);
     const Tensor &ssm_norm_w = need(f, "blk.0.ssm_norm.weight", Type::F32, kHeadDim, 1);
     const Tensor &ssm_out_w = need(f, "blk.0.ssm_out.weight", Type::Q8_0, kInner, kEmbd);
+    // Layer 1's PLE, up to the gated value. Both norm weights hold the 4 streams end to end.
+    const Tensor &ple_key_w = need(f, "blk.1.ple_key.weight", Type::Q8_0, kPleEmbd, kHc);
+    const Tensor &ple_value_w = need(f, "blk.1.ple_value.weight", Type::Q8_0, kPleEmbd, kEmbd);
+    const Tensor &ple_norm_key_w = need(f, "blk.1.ple_norm_key.weight", Type::F32, kHc, 1);
+    const Tensor &ple_norm_query_w = need(f, "blk.1.ple_norm_query.weight", Type::F32, kHc, 1);
     std::printf("%s: %llu-token vocab, %zu steps\n", f.path.c_str(),
                 static_cast<unsigned long long>(vocab), tokens.size());
 
@@ -522,10 +540,13 @@ int run_bringup(int argc, char **argv) {
     MTL::ComputePipelineState *moe_combine =
         qwen4::make_pipeline(device, "ffn.metal", "moe_combine");
     MTL::ComputePipelineState *ple_lookup = qwen4::make_pipeline(device, "ple.metal", "ple_lookup");
+    MTL::ComputePipelineState *ple_gate_value =
+        qwen4::make_pipeline(device, "ple.metal", "ple_gate");
     const std::vector<MTL::ComputePipelineState *> pipelines{
-        embed,       rms_norm,   mul,        scale,         silu,         matvec,    hc_pre,
-        bf16_matvec, gdn_gates,  gdn_conv,   gdn_recurrent, gdn_out_gate, hc_post,   swiglu,
-        f32_matvec,  shexp_gate, moe_router, expert_matvec, moe_combine,  ple_lookup};
+        embed,       rms_norm,    mul,           scale,      silu,          matvec,
+        hc_pre,      bf16_matvec, gdn_gates,     gdn_conv,   gdn_recurrent, gdn_out_gate,
+        hc_post,     swiglu,      f32_matvec,    shexp_gate, moe_router,    expert_matvec,
+        moe_combine, ple_lookup,  ple_gate_value};
     if (std::ranges::find(pipelines, nullptr) != pipelines.end()) {
         return 1;
     }
@@ -540,6 +561,12 @@ int run_bringup(int argc, char **argv) {
     MTL::Buffer *ple_row_ids = device->newBuffer(std::size_t{kPleHeads} * sizeof(std::uint32_t),
                                                  MTL::ResourceStorageModeShared);
     MTL::Buffer *ple_embd = floats(kPleEmbd);
+    MTL::Buffer *ple_key = floats(kHc);
+    MTL::Buffer *ple_value = floats(kEmbd);
+    MTL::Buffer *ple_key_norm = floats(kHc);
+    MTL::Buffer *ple_query = floats(kHc); // the streams, normed
+    MTL::Buffer *ple_gate = floats(kStreams);
+    MTL::Buffer *ple_gated = floats(kHc);
     const auto mix_buffers = [&floats]() {
         return HcMixBuffers{floats(kHc),      floats(kHc), floats(kLowRank + kStreams),
                             floats(kLowRank), floats(kHc), floats(kEmbd)};
@@ -593,6 +620,12 @@ int run_bringup(int argc, char **argv) {
                                              streams,
                                              ple_row_ids,
                                              ple_embd,
+                                             ple_key,
+                                             ple_value,
+                                             ple_key_norm,
+                                             ple_query,
+                                             ple_gate,
+                                             ple_gated,
                                              attn_mix.norm,
                                              attn_mix.hc_norm,
                                              attn_mix.lo_inject,
@@ -643,6 +676,9 @@ int run_bringup(int argc, char **argv) {
 
     const EmbedArgs embed_args{kEmbd, kStreams};
     const PleLookupArgs ple_lookup_args{kPleHeadDim};
+    const NormArgs stream_norm_args{kEmbd, static_cast<float>(*eps)};
+    const EltArgs stream_mul_args{kHc, 0.0F};
+    const PleGateArgs ple_gate_args{kEmbd, 1.0F / std::sqrt(static_cast<float>(kEmbd)), kPleMinAbs};
     const HcMixPipelines mix_pipelines{rms_norm, mul, scale, silu, hc_pre};
     const HcMixWeights attn_mix_w{weights, attn_gamma.offset, attn_down_inject.offset,
                                   attn_up.offset, matvec};
@@ -679,6 +715,21 @@ int run_bringup(int argc, char **argv) {
         enc->dispatchThreadgroups(
             MTL::Size((args.n_rows + kSimdGroups - 1) / kSimdGroups, kExpertsUsed, 1),
             MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
+    };
+    // build_ple's grouped_norm: out = each stream of in RMS-normed on its own, times w.
+    const auto encode_grouped_norm = [&](MTL::ComputeCommandEncoder *enc, const Tensor &w,
+                                         MTL::Buffer *in, MTL::Buffer *out) {
+        enc->setComputePipelineState(rms_norm);
+        enc->setBuffer(in, 0, 0);
+        enc->setBuffer(out, 0, 1);
+        enc->setBytes(&stream_norm_args, sizeof(stream_norm_args), 2);
+        enc->dispatchThreadgroups(MTL::Size(kStreams, 1, 1), MTL::Size(kNormThreads, 1, 1));
+        enc->setComputePipelineState(mul);
+        enc->setBuffer(out, 0, 0);
+        enc->setBuffer(weights, w.offset, 1);
+        enc->setBuffer(out, 0, 2);
+        enc->setBytes(&stream_mul_args, sizeof(stream_mul_args), 3);
+        dispatch_elementwise(enc, kHc);
     };
     const qwen4::Encode encode = [&](MTL::ComputeCommandEncoder *enc) {
         // Embedding: x, and the streams as 4 copies of it (hc_init).
@@ -857,6 +908,22 @@ int run_bringup(int argc, char **argv) {
         enc->setBuffer(streams, 0, 3);
         enc->setBytes(&post_args, sizeof(post_args), 4);
         dispatch_elementwise(enc, kHc);
+
+        // Layer 1's PLE. The key (2048 -> 8192) and the value (2048 -> 2048) come from ple_embd,
+        // the query is l_last-0 itself. Then ple_gate-1 and ple_gated_value-1.
+        encode_matvec(enc, matvec, weights, ple_key_w.offset, ple_embd, ple_key, kPleEmbd, kHc);
+        encode_matvec(enc, matvec, weights, ple_value_w.offset, ple_embd, ple_value, kPleEmbd,
+                      kEmbd);
+        encode_grouped_norm(enc, ple_norm_key_w, ple_key, ple_key_norm);
+        encode_grouped_norm(enc, ple_norm_query_w, streams, ple_query);
+        enc->setComputePipelineState(ple_gate_value);
+        enc->setBuffer(ple_key_norm, 0, 0);
+        enc->setBuffer(ple_query, 0, 1);
+        enc->setBuffer(ple_value, 0, 2);
+        enc->setBuffer(ple_gate, 0, 3);
+        enc->setBuffer(ple_gated, 0, 4);
+        enc->setBytes(&ple_gate_args, sizeof(ple_gate_args), 5);
+        enc->dispatchThreadgroups(MTL::Size(kStreams, 1, 1), MTL::Size(kNormThreads, 1, 1));
     };
 
     const auto data = [](MTL::Buffer *b) { return static_cast<const float *>(b->contents()); };
@@ -943,6 +1010,9 @@ int run_bringup(int argc, char **argv) {
         dump.write(qwen4::layer_name("l_last", 0), data(streams), {kStreams, kEmbd});
         dump.write(qwen4::layer_name("new_state", 0), data(gdn_state),
                    {kVHeads, kHeadDim, kHeadDim});
+        dump.write(qwen4::layer_name("ple_gate", kPleLayer), data(ple_gate), {kStreams, 1});
+        dump.write(qwen4::layer_name("ple_gated_value", kPleLayer), data(ple_gated),
+                   {kStreams, kEmbd});
     }
     std::printf("wrote %zu steps to %s\n", tokens.size(), argv[3]);
 
