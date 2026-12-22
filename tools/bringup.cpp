@@ -6,6 +6,7 @@
 //   build/release/bin/bringup model.gguf refs_dir out_dir --generate
 //   build/release/bin/bringup model.gguf refs_dir out_dir --ref-f16-inputs
 // make tiny-check runs the last two on the tiny model, make real-check the real model.
+//   build/release/bin/bringup model.gguf refs_dir out_dir --generate --profile
 //
 // Feeds the same input tokens as the reference (the prompt, then the generated tokens, from
 // refs/tiny-metal/manifest.json), one per step. With --generate only the prompt is fed, then the
@@ -27,6 +28,7 @@
 // which adds to its input streams. All in one command buffer per step.
 
 #include "dump.h"
+#include "encoder.h"
 #include "gguf.h"
 #include "metal_util.h"
 
@@ -56,6 +58,7 @@
 
 namespace {
 
+using qwen4::Encoder;
 using qwen4::gguf::File;
 using qwen4::gguf::Model;
 using qwen4::gguf::Tensor;
@@ -357,39 +360,39 @@ struct Weights {
     std::vector<MTL::Buffer *> shards;
 
     // Binds tensor t at its place in its shard.
-    void bind(MTL::ComputeCommandEncoder *enc, const Tensor &t, NS::UInteger index) const {
-        enc->setBuffer(shards.at(t.shard), t.offset, index);
+    void bind(Encoder &enc, const Tensor &t, NS::UInteger index) const {
+        enc.setBuffer(shards.at(t.shard), t.offset, index);
     }
 };
 
 // One thread per number, for the element-wise kernels. Buffers and args are set by the caller.
-void dispatch_elementwise(MTL::ComputeCommandEncoder *enc, std::uint32_t n) {
-    enc->dispatchThreads(MTL::Size(n, 1, 1), MTL::Size(std::min(n, kEltThreads), 1, 1));
+void dispatch_elementwise(Encoder &enc, std::uint32_t n) {
+    enc.dispatchThreads(MTL::Size(n, 1, 1), MTL::Size(std::min(n, kEltThreads), 1, 1));
 }
 
 // y = W x with a matvec kernel (q8_0, bf16 or f32), W the tensor w (n_in in, n_rows out). R is the
-// rows per SIMD group the kernel was built for. note(johnkimec): R = 1 but for the LM head, since
-// the other matrices are small (2 to 17 MB) and need every SIMD group they can get (CONVENTIONS.md,
-// matvec shape).
+// rows per SIMD group the kernel was built for.
+// note(johnkimec): R = 1 but for the LM head, since the other matrices are small (2 to 27 MB) and
+// need every SIMD group they can get (CONVENTIONS.md, matvec shape).
 template <std::uint32_t R = 1>
-void encode_matvec(MTL::ComputeCommandEncoder *enc, MTL::ComputePipelineState *pso,
-                   const Weights &weights, const Tensor &w, MTL::Buffer *x, MTL::Buffer *y,
-                   std::uint32_t n_in, std::uint32_t n_rows) {
+void encode_matvec(Encoder &enc, MTL::ComputePipelineState *pso, const Weights &weights,
+                   const Tensor &w, MTL::Buffer *x, MTL::Buffer *y, std::uint32_t n_in,
+                   std::uint32_t n_rows) {
     const MatvecArgs args{n_in, n_rows};
-    enc->setComputePipelineState(pso);
+    enc.setComputePipelineState(pso);
     weights.bind(enc, w, 0);
-    enc->setBuffer(x, 0, 1);
-    enc->setBuffer(y, 0, 2);
-    enc->setBytes(&args, sizeof(args), 3);
+    enc.setBuffer(x, 0, 1);
+    enc.setBuffer(y, 0, 2);
+    enc.setBytes(&args, sizeof(args), 3);
     const std::uint32_t rows_per_group = kSimdGroups * R;
     const std::uint32_t groups = (n_rows + rows_per_group - 1) / rows_per_group;
-    enc->dispatchThreadgroups(MTL::Size(groups, 1, 1),
-                              MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
+    enc.dispatchThreadgroups(MTL::Size(groups, 1, 1),
+                             MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
 }
 
 // The weights of one build_hc_mix. down_inject holds 256 low-rank down rows, then n_inject inject
-// rows (one per stream, none in the final mix). matvec is the pipeline
-// for down_inject's and up's type.
+// rows (one per stream, none in the final mix). matvec is the pipeline for
+// down_inject's and up's type.
 struct HcMixWeights {
     const Weights &weights;
     const Tensor &gamma;
@@ -448,52 +451,53 @@ struct Pipelines {
 };
 
 // build_hc_mix: the 4 residual streams in, the block's input (mixed) and the inject weights out.
-void encode_hc_mix(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const HcMixWeights &w,
-                   MTL::Buffer *streams, const HcMixBuffers &b, float eps) {
+void encode_hc_mix(Encoder &enc, const Pipelines &p, const HcMixWeights &w, MTL::Buffer *streams,
+                   const HcMixBuffers &b, float eps) {
     const NormArgs norm_args{kEmbd, eps};
     const EltArgs mul_args{kHc, 0.0F};
     const EltArgs scale_args{kLowRank + w.n_inject, 1.0F / kStreams};
     const EltArgs silu_args{kLowRank, 0.0F};
     const HcArgs hc_args{kEmbd, kStreams};
 
+    enc.group("blends");
     // norm: each stream normalised on its own.
-    enc->setComputePipelineState(p.rms_norm);
-    enc->setBuffer(streams, 0, 0);
-    enc->setBuffer(b.norm, 0, 1);
-    enc->setBytes(&norm_args, sizeof(norm_args), 2);
-    enc->dispatchThreadgroups(MTL::Size(kStreams, 1, 1), MTL::Size(kNormThreads, 1, 1));
+    enc.setComputePipelineState(p.rms_norm);
+    enc.setBuffer(streams, 0, 0);
+    enc.setBuffer(b.norm, 0, 1);
+    enc.setBytes(&norm_args, sizeof(norm_args), 2);
+    enc.dispatchThreadgroups(MTL::Size(kStreams, 1, 1), MTL::Size(kNormThreads, 1, 1));
 
     // hc_norm: times each stream's gamma. One 8192-number vector from here.
-    enc->setComputePipelineState(p.mul);
-    enc->setBuffer(b.norm, 0, 0);
+    enc.setComputePipelineState(p.mul);
+    enc.setBuffer(b.norm, 0, 0);
     w.weights.bind(enc, w.gamma, 1);
-    enc->setBuffer(b.hc_norm, 0, 2);
-    enc->setBytes(&mul_args, sizeof(mul_args), 3);
+    enc.setBuffer(b.hc_norm, 0, 2);
+    enc.setBytes(&mul_args, sizeof(mul_args), 3);
     dispatch_elementwise(enc, kHc);
 
     // lo (rows 0 to 255) and hc_inject (rows 256 to 259) from one matvec, all times 1/4.
     encode_matvec(enc, w.matvec, w.weights, w.down_inject, b.hc_norm, b.lo_inject, kHc,
                   kLowRank + w.n_inject);
-    enc->setComputePipelineState(p.scale);
-    enc->setBuffer(b.lo_inject, 0, 0);
-    enc->setBuffer(b.lo_inject, 0, 1);
-    enc->setBytes(&scale_args, sizeof(scale_args), 2);
+    enc.setComputePipelineState(p.scale);
+    enc.setBuffer(b.lo_inject, 0, 0);
+    enc.setBuffer(b.lo_inject, 0, 1);
+    enc.setBytes(&scale_args, sizeof(scale_args), 2);
     dispatch_elementwise(enc, kLowRank + w.n_inject);
 
     // hc_gate: silu(lo), then back up to 8192.
-    enc->setComputePipelineState(p.silu);
-    enc->setBuffer(b.lo_inject, 0, 0);
-    enc->setBuffer(b.lo, 0, 1);
-    enc->setBytes(&silu_args, sizeof(silu_args), 2);
+    enc.setComputePipelineState(p.silu);
+    enc.setBuffer(b.lo_inject, 0, 0);
+    enc.setBuffer(b.lo, 0, 1);
+    enc.setBytes(&silu_args, sizeof(silu_args), 2);
     dispatch_elementwise(enc, kLowRank);
     encode_matvec(enc, w.matvec, w.weights, w.up, b.lo, b.gate, kLowRank, kHc);
 
     // hc_mixed: each stream times sigmoid(its gate), then the mean of the streams.
-    enc->setComputePipelineState(p.hc_pre);
-    enc->setBuffer(b.hc_norm, 0, 0);
-    enc->setBuffer(b.gate, 0, 1);
-    enc->setBuffer(b.mixed, 0, 2);
-    enc->setBytes(&hc_args, sizeof(hc_args), 3);
+    enc.setComputePipelineState(p.hc_pre);
+    enc.setBuffer(b.hc_norm, 0, 0);
+    enc.setBuffer(b.gate, 0, 1);
+    enc.setBuffer(b.mixed, 0, 2);
+    enc.setBytes(&hc_args, sizeof(hc_args), 3);
     dispatch_elementwise(enc, kEmbd);
 }
 
@@ -887,8 +891,8 @@ using Layer = std::variant<DeltaNetLayer, QsaLayer>;
 
 // PLE, at the start of layer 1. The norm weights and the conv hold the 4 streams end to end.
 struct Ple {
-    const Tensor
-        &table; // the n-gram table, 67072 rows in the tiny model, 160003584 in the real one
+    // The n-gram table, 67072 rows in the tiny model and 160003584 in the real one.
+    const Tensor &table;
     const Tensor &key_w;
     const Tensor &value_w;
     const Tensor &norm_key_w;
@@ -958,18 +962,17 @@ void copy_states(DeltaNetLayer &layer) {
 }
 
 // y[s] = W[ids[s]] x[s] for the 8 chosen experts, x_stride floats between slots' x.
-void encode_experts(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const Weights &weights,
-                    const Tensor &w, MTL::Buffer *ids, MTL::Buffer *in, MTL::Buffer *out,
-                    std::uint32_t x_stride) {
+void encode_experts(Encoder &enc, const Pipelines &p, const Weights &weights, const Tensor &w,
+                    MTL::Buffer *ids, MTL::Buffer *in, MTL::Buffer *out, std::uint32_t x_stride) {
     const ExpertArgs args{static_cast<std::uint32_t>(w.ne[0]), static_cast<std::uint32_t>(w.ne[1]),
                           x_stride, static_cast<std::uint32_t>(w.nbytes / w.ne[2])};
-    enc->setComputePipelineState(p.expert_matvec);
+    enc.setComputePipelineState(p.expert_matvec);
     weights.bind(enc, w, 0);
-    enc->setBuffer(in, 0, 1);
-    enc->setBuffer(out, 0, 2);
-    enc->setBuffer(ids, 0, 3);
-    enc->setBytes(&args, sizeof(args), 4);
-    enc->dispatchThreadgroups(
+    enc.setBuffer(in, 0, 1);
+    enc.setBuffer(out, 0, 2);
+    enc.setBuffer(ids, 0, 3);
+    enc.setBytes(&args, sizeof(args), 4);
+    enc.dispatchThreadgroups(
         MTL::Size((args.n_rows + kSimdGroups - 1) / kSimdGroups, kExpertsUsed, 1),
         MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
 }
@@ -977,7 +980,7 @@ void encode_experts(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const W
 // The start of every layer: the attention blend, norm-N to hc_mixed-N. in is the 4 streams (8192
 // floats). The block reads b.attn_mix.mixed and writes b.block_out. The comments name the tensors
 // for layer N, with .1 and .2 for repeats in the layer.
-void encode_attn_blend(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const Weights &weights,
+void encode_attn_blend(Encoder &enc, const Pipelines &p, const Weights &weights,
                        const LayerWeights &w, const LayerBuffers &b, MTL::Buffer *in, float eps) {
     const HcMixWeights attn_mix_w{weights, *w.attn_gamma, *w.attn_down_inject, *w.attn_up,
                                   p.matvec};
@@ -985,7 +988,7 @@ void encode_attn_blend(MTL::ComputeCommandEncoder *enc, const Pipelines &p, cons
 }
 
 // The DeltaNet block (build_layer_attn_linear), from layer.attn_mix.mixed to layer.block_out.
-void encode_deltanet(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const Weights &weights,
+void encode_deltanet(Encoder &enc, const Pipelines &p, const Weights &weights,
                      const DeltaNetWeights &w, const DeltaNetBuffers &b, const LayerBuffers &layer,
                      float eps) {
     MTL::Buffer *x = layer.attn_mix.mixed;
@@ -1001,119 +1004,120 @@ void encode_deltanet(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const 
     const NormArgs head_norm_args{kHeadDim, eps};
     const OutGateArgs out_gate_args{kInner, kHeadDim};
 
+    enc.group("DeltaNet projections");
     // DeltaNet projections. q, k, v and z from one Q8_0 matvec, beta and alpha from one BF16
     // matvec, both reading hc_mixed-N.
     encode_matvec(enc, p.matvec, weights, *w.qkvz, x, b.qkvz, kEmbd, kQkvz);
     encode_matvec(enc, p.bf16_matvec, weights, *w.beta_alpha, x, b.ba, kEmbd, kBetaAlpha);
 
+    enc.group("recurrence");
     // beta_sigmoid-N, a_softplus-N and gate-N, one thread per v head.
-    enc->setComputePipelineState(p.gdn_gates);
-    enc->setBuffer(b.ba, 0, 0);
+    enc.setComputePipelineState(p.gdn_gates);
+    enc.setBuffer(b.ba, 0, 0);
     weights.bind(enc, *w.dt, 1);
     weights.bind(enc, *w.a, 2);
-    enc->setBuffer(b.beta, 0, 3);
-    enc->setBuffer(b.a_softplus, 0, 4);
-    enc->setBuffer(b.gdn_gate, 0, 5);
-    enc->setBytes(&gate_args, sizeof(gate_args), 6);
+    enc.setBuffer(b.beta, 0, 3);
+    enc.setBuffer(b.a_softplus, 0, 4);
+    enc.setBuffer(b.gdn_gate, 0, 5);
+    enc.setBytes(&gate_args, sizeof(gate_args), 6);
     dispatch_elementwise(enc, kVHeads);
 
     // conv_output_raw-N and conv_output_silu-N from the conv window, which moves on by one.
-    enc->setComputePipelineState(p.gdn_conv);
-    enc->setBuffer(b.qkvz, 0, 0);
+    enc.setComputePipelineState(p.gdn_conv);
+    enc.setBuffer(b.qkvz, 0, 0);
     weights.bind(enc, *w.conv, 1);
-    enc->setBuffer(b.conv_state, 0, 2);
-    enc->setBuffer(b.conv_raw, 0, 3);
-    enc->setBuffer(b.conv_out, 0, 4);
-    enc->setBytes(&conv_args, sizeof(conv_args), 5);
+    enc.setBuffer(b.conv_state, 0, 2);
+    enc.setBuffer(b.conv_raw, 0, 3);
+    enc.setBuffer(b.conv_out, 0, 4);
+    enc.setBytes(&conv_args, sizeof(conv_args), 5);
     dispatch_elementwise(enc, kQkv);
 
     // q_conv_predelta-N and k_conv_predelta-N: each q and k head scaled to unit length. q and
     // k sit next to each other, so one dispatch covers all 32 heads.
-    enc->setComputePipelineState(p.rms_norm);
-    enc->setBuffer(b.conv_out, 0, 0);
-    enc->setBuffer(b.qk_norm, 0, 1);
-    enc->setBytes(&l2_args, sizeof(l2_args), 2);
-    enc->dispatchThreadgroups(MTL::Size(kQk / kHeadDim, 1, 1), MTL::Size(kHeadDim, 1, 1));
-    enc->setComputePipelineState(p.scale);
-    enc->setBuffer(b.qk_norm, 0, 0);
-    enc->setBuffer(b.qk_norm, 0, 1);
-    enc->setBytes(&l2_scale_args, sizeof(l2_scale_args), 2);
+    enc.setComputePipelineState(p.rms_norm);
+    enc.setBuffer(b.conv_out, 0, 0);
+    enc.setBuffer(b.qk_norm, 0, 1);
+    enc.setBytes(&l2_args, sizeof(l2_args), 2);
+    enc.dispatchThreadgroups(MTL::Size(kQk / kHeadDim, 1, 1), MTL::Size(kHeadDim, 1, 1));
+    enc.setComputePipelineState(p.scale);
+    enc.setBuffer(b.qk_norm, 0, 0);
+    enc.setBuffer(b.qk_norm, 0, 1);
+    enc.setBytes(&l2_scale_args, sizeof(l2_scale_args), 2);
     dispatch_elementwise(enc, kQk);
 
     // attn_output-N and the state moved on in place (new_state-N). One SIMD group per state
     // row, 32 heads x 128 rows.
-    enc->setComputePipelineState(p.gdn_recurrent);
-    enc->setBuffer(b.qk_norm, 0, 0);
-    enc->setBuffer(b.qk_norm, std::size_t{kQ} * sizeof(float), 1);
-    enc->setBuffer(b.conv_out, std::size_t{kQk} * sizeof(float), 2);
-    enc->setBuffer(b.gdn_gate, 0, 3);
-    enc->setBuffer(b.beta, 0, 4);
-    enc->setBuffer(b.gdn_state, 0, 5);
-    enc->setBuffer(b.attn_out, 0, 6);
-    enc->setBytes(&recurrent_args, sizeof(recurrent_args), 7);
-    enc->dispatchThreadgroups(MTL::Size(kInner / kSimdGroups, 1, 1),
-                              MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
+    enc.setComputePipelineState(p.gdn_recurrent);
+    enc.setBuffer(b.qk_norm, 0, 0);
+    enc.setBuffer(b.qk_norm, std::size_t{kQ} * sizeof(float), 1);
+    enc.setBuffer(b.conv_out, std::size_t{kQk} * sizeof(float), 2);
+    enc.setBuffer(b.gdn_gate, 0, 3);
+    enc.setBuffer(b.beta, 0, 4);
+    enc.setBuffer(b.gdn_state, 0, 5);
+    enc.setBuffer(b.attn_out, 0, 6);
+    enc.setBytes(&recurrent_args, sizeof(recurrent_args), 7);
+    enc.dispatchThreadgroups(MTL::Size(kInner / kSimdGroups, 1, 1),
+                             MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
 
     // norm-N.1: each head of attn_output RMS-normed on its own.
-    enc->setComputePipelineState(p.rms_norm);
-    enc->setBuffer(b.attn_out, 0, 0);
-    enc->setBuffer(b.attn_norm, 0, 1);
-    enc->setBytes(&head_norm_args, sizeof(head_norm_args), 2);
-    enc->dispatchThreadgroups(MTL::Size(kVHeads, 1, 1), MTL::Size(kHeadDim, 1, 1));
+    enc.setComputePipelineState(p.rms_norm);
+    enc.setBuffer(b.attn_out, 0, 0);
+    enc.setBuffer(b.attn_norm, 0, 1);
+    enc.setBytes(&head_norm_args, sizeof(head_norm_args), 2);
+    enc.dispatchThreadgroups(MTL::Size(kVHeads, 1, 1), MTL::Size(kHeadDim, 1, 1));
 
     // final_output-N: times ssm_norm, times sigmoid(z).
-    enc->setComputePipelineState(p.gdn_out_gate);
-    enc->setBuffer(b.attn_norm, 0, 0);
+    enc.setComputePipelineState(p.gdn_out_gate);
+    enc.setBuffer(b.attn_norm, 0, 0);
     weights.bind(enc, *w.ssm_norm, 1);
-    enc->setBuffer(b.qkvz, std::size_t{kQkv} * sizeof(float), 2);
-    enc->setBuffer(b.final_out, 0, 3);
-    enc->setBytes(&out_gate_args, sizeof(out_gate_args), 4);
+    enc.setBuffer(b.qkvz, std::size_t{kQkv} * sizeof(float), 2);
+    enc.setBuffer(b.final_out, 0, 3);
+    enc.setBytes(&out_gate_args, sizeof(out_gate_args), 4);
     dispatch_elementwise(enc, kInner);
 
+    enc.group("DeltaNet projections");
     // linear_attn_out-N: back to the hidden size.
     encode_matvec(enc, p.matvec, weights, *w.ssm_out, b.final_out, y, kInner, kEmbd);
 }
 
 // RMS norm of each head of dim numbers (to norm), then times the same w for every head (to y).
-void encode_head_norm(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const Weights &weights,
-                      const Tensor &w, MTL::Buffer *x, MTL::Buffer *norm, MTL::Buffer *y,
-                      std::uint32_t n_heads, std::uint32_t dim, float eps) {
+void encode_head_norm(Encoder &enc, const Pipelines &p, const Weights &weights, const Tensor &w,
+                      MTL::Buffer *x, MTL::Buffer *norm, MTL::Buffer *y, std::uint32_t n_heads,
+                      std::uint32_t dim, float eps) {
     const NormArgs norm_args{dim, eps};
-    enc->setComputePipelineState(p.rms_norm);
-    enc->setBuffer(x, 0, 0);
-    enc->setBuffer(norm, 0, 1);
-    enc->setBytes(&norm_args, sizeof(norm_args), 2);
-    enc->dispatchThreadgroups(MTL::Size(n_heads, 1, 1), MTL::Size(dim, 1, 1));
+    enc.setComputePipelineState(p.rms_norm);
+    enc.setBuffer(x, 0, 0);
+    enc.setBuffer(norm, 0, 1);
+    enc.setBytes(&norm_args, sizeof(norm_args), 2);
+    enc.dispatchThreadgroups(MTL::Size(n_heads, 1, 1), MTL::Size(dim, 1, 1));
     const MulHeadArgs mul_args{n_heads * dim, dim};
-    enc->setComputePipelineState(p.mul_head);
-    enc->setBuffer(norm, 0, 0);
+    enc.setComputePipelineState(p.mul_head);
+    enc.setBuffer(norm, 0, 0);
     weights.bind(enc, w, 1);
-    enc->setBuffer(y, 0, 2);
-    enc->setBytes(&mul_args, sizeof(mul_args), 3);
+    enc.setBuffer(y, 0, 2);
+    enc.setBytes(&mul_args, sizeof(mul_args), 3);
     dispatch_elementwise(enc, n_heads * dim);
 }
 
 // y = x turned to position pos, the first 64 numbers of each head of dim.
-void encode_rope(MTL::ComputeCommandEncoder *enc, const Pipelines &p, MTL::Buffer *x,
-                 MTL::Buffer *y, std::uint32_t n_heads, std::uint32_t dim, float freq_base,
-                 std::uint32_t pos) {
+void encode_rope(Encoder &enc, const Pipelines &p, MTL::Buffer *x, MTL::Buffer *y,
+                 std::uint32_t n_heads, std::uint32_t dim, float freq_base, std::uint32_t pos) {
     const RopeArgs args{n_heads * dim, dim, kRopeDims, freq_base, static_cast<float>(pos)};
-    enc->setComputePipelineState(p.rope);
-    enc->setBuffer(x, 0, 0);
-    enc->setBuffer(y, 0, 1);
-    enc->setBytes(&args, sizeof(args), 2);
+    enc.setComputePipelineState(p.rope);
+    enc.setBuffer(x, 0, 0);
+    enc.setBuffer(y, 0, 1);
+    enc.setBytes(&args, sizeof(args), 2);
     dispatch_elementwise(enc, args.n);
 }
 
 // Writes n floats of x, then n_zero zeros, into an f16 cache, starting at its number first.
-void encode_store(MTL::ComputeCommandEncoder *enc, const Pipelines &p, MTL::Buffer *x,
-                  MTL::Buffer *cache, std::uint32_t first, std::uint32_t n,
-                  std::uint32_t n_zero = 0) {
+void encode_store(Encoder &enc, const Pipelines &p, MTL::Buffer *x, MTL::Buffer *cache,
+                  std::uint32_t first, std::uint32_t n, std::uint32_t n_zero = 0) {
     const StoreArgs args{n, n_zero};
-    enc->setComputePipelineState(p.store_f16);
-    enc->setBuffer(x, 0, 0);
-    enc->setBuffer(cache, std::size_t{first} * sizeof(std::uint16_t), 1);
-    enc->setBytes(&args, sizeof(args), 2);
+    enc.setComputePipelineState(p.store_f16);
+    enc.setBuffer(x, 0, 0);
+    enc.setBuffer(cache, std::size_t{first} * sizeof(std::uint16_t), 1);
+    enc.setBytes(&args, sizeof(args), 2);
     dispatch_elementwise(enc, n + n_zero);
 }
 
@@ -1125,8 +1129,8 @@ struct QsaStep {
 };
 
 // The indexer (build_qsa_sel): which cache rows the attention reads, as b.mask. x is hc_mixed-N.
-void encode_indexer(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const Weights &weights,
-                    const QsaWeights &w, const QsaBuffers &b, MTL::Buffer *x, const QsaStep &t) {
+void encode_indexer(Encoder &enc, const Pipelines &p, const Weights &weights, const QsaWeights &w,
+                    const QsaBuffers &b, MTL::Buffer *x, const QsaStep &t) {
     const auto [eps, freq_base, pos] = t;
     const std::uint32_t n_blocks = (pos + 1) / kIdxBlock;
     const bool full = (pos + 1) % kIdxBlock == 0; // this token fills a block
@@ -1146,16 +1150,17 @@ void encode_indexer(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const W
         .scale = 1.0F / std::sqrt(static_cast<float>(kIdxDim)),
     };
 
+    enc.group("attention");
     // indexer_k_raw-N, stored with an empty pooled slot after it.
     encode_matvec(enc, p.bf16_matvec, weights, *w.idx_k, x, b.idx_raw, kEmbd, kIdxDim);
     encode_store(enc, p, b.f16.idx_raw, b.idx_cache, pos * 2 * kIdxDim, kIdxDim, kIdxDim);
 
     // indexer_pool_k_new-N: the mean of the block's raw keys, normed (norm-N.3) and turned to the
     // position of its first token. Stored with its last token.
-    enc->setComputePipelineState(p.indexer_pool);
-    enc->setBuffer(b.idx_cache, 0, 0);
-    enc->setBuffer(b.idx_mean, 0, 1);
-    enc->setBytes(&args, sizeof(args), 2);
+    enc.setComputePipelineState(p.indexer_pool);
+    enc.setBuffer(b.idx_cache, 0, 0);
+    enc.setBuffer(b.idx_mean, 0, 1);
+    enc.setBytes(&args, sizeof(args), 2);
     dispatch_elementwise(enc, kIdxDim);
     encode_head_norm(enc, p, weights, *w.idx_k_norm, b.idx_mean, b.idx_norm, b.idx_normed, 1,
                      kIdxDim, eps);
@@ -1163,10 +1168,10 @@ void encode_indexer(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const W
     encode_store(enc, p, b.f16.idx_pool, b.idx_cache, ((2 * slot) + 1) * kIdxDim, kIdxDim);
 
     // indexer_k-N: the pooled keys, one row per block.
-    enc->setComputePipelineState(p.indexer_gather);
-    enc->setBuffer(b.idx_cache, 0, 0);
-    enc->setBuffer(b.idx_k, 0, 1);
-    enc->setBytes(&args, sizeof(args), 2);
+    enc.setComputePipelineState(p.indexer_gather);
+    enc.setBuffer(b.idx_cache, 0, 0);
+    enc.setBuffer(b.idx_k, 0, 1);
+    enc.setBytes(&args, sizeof(args), 2);
     dispatch_elementwise(enc, kIdxRows * kIdxDim);
 
     // indexer_q-N, 4 heads of 128, with norm-N.4 on the way.
@@ -1176,23 +1181,22 @@ void encode_indexer(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const W
     encode_rope(enc, p, b.idx_q_normed, b.idx_q, kIdxHeads, kIdxDim, freq_base, pos);
 
     // indexer_score-N, then indexer_sel-N, which kq_mask_qsa-N repeats.
-    enc->setComputePipelineState(p.indexer_score);
-    enc->setBuffer(b.f16.idx_q, 0, 0);
-    enc->setBuffer(b.idx_k, 0, 1);
-    enc->setBuffer(b.score, 0, 2);
-    enc->setBytes(&args, sizeof(args), 3);
-    enc->dispatchThreadgroups(MTL::Size(kIdxRows, 1, 1), MTL::Size(kSimdWidth, 1, 1));
-    enc->setComputePipelineState(p.indexer_mask);
-    enc->setBuffer(b.score, 0, 0);
-    enc->setBuffer(b.mask, 0, 1);
-    enc->setBytes(&args, sizeof(args), 2);
+    enc.setComputePipelineState(p.indexer_score);
+    enc.setBuffer(b.f16.idx_q, 0, 0);
+    enc.setBuffer(b.idx_k, 0, 1);
+    enc.setBuffer(b.score, 0, 2);
+    enc.setBytes(&args, sizeof(args), 3);
+    enc.dispatchThreadgroups(MTL::Size(kIdxRows, 1, 1), MTL::Size(kSimdWidth, 1, 1));
+    enc.setComputePipelineState(p.indexer_mask);
+    enc.setBuffer(b.score, 0, 0);
+    enc.setBuffer(b.mask, 0, 1);
+    enc.setBytes(&args, sizeof(args), 2);
     dispatch_elementwise(enc, kCells);
 }
 
 // The QSA block (build_layer_attn), from layer.attn_mix.mixed to layer.block_out.
-void encode_qsa(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const Weights &weights,
-                const QsaWeights &w, const QsaBuffers &b, const LayerBuffers &layer,
-                const QsaStep &t) {
+void encode_qsa(Encoder &enc, const Pipelines &p, const Weights &weights, const QsaWeights &w,
+                const QsaBuffers &b, const LayerBuffers &layer, const QsaStep &t) {
     const auto [eps, freq_base, pos] = t;
     MTL::Buffer *x = layer.attn_mix.mixed;
     MTL::Buffer *y = layer.block_out;
@@ -1203,11 +1207,11 @@ void encode_qsa(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const Weigh
     encode_matvec(enc, p.matvec, weights, *w.k, x, b.k, kEmbd, kKv);
     encode_matvec(enc, p.matvec, weights, *w.v, x, b.v, kEmbd, kKv);
     const SplitArgs split_args{kQHeads, kAttnDim};
-    enc->setComputePipelineState(p.split_q_gate);
-    enc->setBuffer(b.q_full, 0, 0);
-    enc->setBuffer(b.q, 0, 1);
-    enc->setBuffer(b.gate, 0, 2);
-    enc->setBytes(&split_args, sizeof(split_args), 3);
+    enc.setComputePipelineState(p.split_q_gate);
+    enc.setBuffer(b.q_full, 0, 0);
+    enc.setBuffer(b.q, 0, 1);
+    enc.setBuffer(b.gate, 0, 2);
+    enc.setBytes(&split_args, sizeof(split_args), 3);
     dispatch_elementwise(enc, kAttnOut);
 
     // Qcur_normed-N and Kcur_normed-N (norm-N.1 and .2 on the way), then Qcur-N and Kcur-N.1.
@@ -1222,28 +1226,28 @@ void encode_qsa(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const Weigh
     encode_store(enc, p, b.f16.v, b.v_cache, pos * kKv, kKv);
     const AttnArgs attn_args{kQHeads, kKvHeads, kAttnDim, kCells,
                              1.0F / std::sqrt(static_cast<float>(kAttnDim))};
-    enc->setComputePipelineState(p.qsa_attn);
-    enc->setBuffer(b.f16.q, 0, 0);
-    enc->setBuffer(b.k_cache, 0, 1);
-    enc->setBuffer(b.v_cache, 0, 2);
-    enc->setBuffer(b.mask, 0, 3);
-    enc->setBuffer(b.pregate, 0, 4);
-    enc->setBytes(&attn_args, sizeof(attn_args), 5);
-    enc->dispatchThreadgroups(MTL::Size(kQHeads, 1, 1), MTL::Size(kSimdWidth, 1, 1));
+    enc.setComputePipelineState(p.qsa_attn);
+    enc.setBuffer(b.f16.q, 0, 0);
+    enc.setBuffer(b.k_cache, 0, 1);
+    enc.setBuffer(b.v_cache, 0, 2);
+    enc.setBuffer(b.mask, 0, 3);
+    enc.setBuffer(b.pregate, 0, 4);
+    enc.setBytes(&attn_args, sizeof(attn_args), 5);
+    enc.dispatchThreadgroups(MTL::Size(kQHeads, 1, 1), MTL::Size(kSimdWidth, 1, 1));
 
     // gate_sigmoid-N and attn_gated-N, then attn_output-N, back to the hidden size.
-    enc->setComputePipelineState(p.attn_gate);
-    enc->setBuffer(b.pregate, 0, 0);
-    enc->setBuffer(b.gate, 0, 1);
-    enc->setBuffer(b.gate_sig, 0, 2);
-    enc->setBuffer(b.gated, 0, 3);
+    enc.setComputePipelineState(p.attn_gate);
+    enc.setBuffer(b.pregate, 0, 0);
+    enc.setBuffer(b.gate, 0, 1);
+    enc.setBuffer(b.gate_sig, 0, 2);
+    enc.setBuffer(b.gated, 0, 3);
     dispatch_elementwise(enc, kAttnOut);
     encode_matvec(enc, p.matvec, weights, *w.out, b.gated, y, kAttnOut, kEmbd);
 }
 
 // The rest of every layer: the block's hc_combine, the FFN blend, the MoE FFN and its hc_combine.
 // in is the layer's input streams. The result goes to b.out.
-void encode_layer_end(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const Weights &weights,
+void encode_layer_end(Encoder &enc, const Pipelines &p, const Weights &weights,
                       const LayerWeights &w, const LayerBuffers &b, MTL::Buffer *in, float eps) {
     const HcMixWeights ffn_mix_w{weights, *w.ffn_gamma, *w.ffn_down_inject, *w.ffn_up,
                                  p.bf16_matvec};
@@ -1255,89 +1259,94 @@ void encode_layer_end(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const
     const EltArgs exp_swiglu_args{kExpertsUsed * kExpertFf, 0.0F};
     const CombineArgs combine_args{kEmbd, kExpertsUsed};
 
+    enc.group("blends");
     // hc_combine-N: the block output added into each stream, weighted by hc_inject-N.
-    enc->setComputePipelineState(p.hc_post);
-    enc->setBuffer(in, 0, 0);
-    enc->setBuffer(b.block_out, 0, 1);
-    enc->setBuffer(b.attn_mix.lo_inject, std::size_t{kLowRank} * sizeof(float), 2);
-    enc->setBuffer(b.combined, 0, 3);
-    enc->setBytes(&post_args, sizeof(post_args), 4);
+    enc.setComputePipelineState(p.hc_post);
+    enc.setBuffer(in, 0, 0);
+    enc.setBuffer(b.block_out, 0, 1);
+    enc.setBuffer(b.attn_mix.lo_inject, std::size_t{kLowRank} * sizeof(float), 2);
+    enc.setBuffer(b.combined, 0, 3);
+    enc.setBytes(&post_args, sizeof(post_args), 4);
     dispatch_elementwise(enc, kHc);
 
     // The FFN blend on hc_combine-N: norm-N.2 (norm-N.5 in a QSA layer), hc_norm-N.1,
     // hc_inject-N.1, hc_gate-N.1, hc_mixed-N.1.
     encode_hc_mix(enc, p, ffn_mix_w, b.combined, b.ffn_mix, eps);
 
+    enc.group("shared expert");
     // Shared expert on hc_mixed-N.1: ffn_gate-N and ffn_up-N (2048 -> 512), ffn_swiglu-N,
     // ffn_shexp-N (512 -> 2048).
     encode_matvec(enc, p.matvec, weights, *w.shexp_gate, b.ffn_mix.mixed, b.sh_gate, kEmbd,
                   kShexpFf);
     encode_matvec(enc, p.matvec, weights, *w.shexp_up, b.ffn_mix.mixed, b.sh_up, kEmbd, kShexpFf);
-    enc->setComputePipelineState(p.swiglu);
-    enc->setBuffer(b.sh_gate, 0, 0);
-    enc->setBuffer(b.sh_up, 0, 1);
-    enc->setBuffer(b.sh_swiglu, 0, 2);
-    enc->setBytes(&swiglu_args, sizeof(swiglu_args), 3);
+    enc.setComputePipelineState(p.swiglu);
+    enc.setBuffer(b.sh_gate, 0, 0);
+    enc.setBuffer(b.sh_up, 0, 1);
+    enc.setBuffer(b.sh_swiglu, 0, 2);
+    enc.setBytes(&swiglu_args, sizeof(swiglu_args), 3);
     dispatch_elementwise(enc, kShexpFf);
     encode_matvec(enc, p.matvec, weights, *w.shexp_down, b.sh_swiglu, b.sh_out, kShexpFf, kEmbd);
 
     // shared_expert_gate-N (one number), its sigmoid, and ffn_shexp_gated-N.
     encode_matvec(enc, p.f32_matvec, weights, *w.shexp_inp, b.ffn_mix.mixed, b.sh_inp, kEmbd, 1);
-    enc->setComputePipelineState(p.shexp_gate);
-    enc->setBuffer(b.sh_out, 0, 0);
-    enc->setBuffer(b.sh_inp, 0, 1);
-    enc->setBuffer(b.sh_inp, sizeof(float), 2);
-    enc->setBuffer(b.sh_gated, 0, 3);
-    enc->setBytes(&shexp_gate_args, sizeof(shexp_gate_args), 4);
+    enc.setComputePipelineState(p.shexp_gate);
+    enc.setBuffer(b.sh_out, 0, 0);
+    enc.setBuffer(b.sh_inp, 0, 1);
+    enc.setBuffer(b.sh_inp, sizeof(float), 2);
+    enc.setBuffer(b.sh_gated, 0, 3);
+    enc.setBytes(&shexp_gate_args, sizeof(shexp_gate_args), 4);
     dispatch_elementwise(enc, kEmbd);
 
+    enc.group("router");
     // MoE router on hc_mixed-N.1: ffn_moe_logits-N (2048 -> 16), ffn_moe_probs-N, the 8 best
     // experts, ffn_moe_weights-N, its sum (clamped) and ffn_moe_weights_norm-N.
     encode_matvec(enc, p.f32_matvec, weights, *w.router, b.ffn_mix.mixed, b.router_logits, kEmbd,
                   n_experts);
-    enc->setComputePipelineState(p.moe_router);
-    enc->setBuffer(b.router_logits, 0, 0);
-    enc->setBuffer(b.router_probs, 0, 1);
-    enc->setBuffer(b.expert_ids, 0, 2);
-    enc->setBuffer(b.expert_w, 0, 3);
-    enc->setBytes(&router_args, sizeof(router_args), 4);
-    enc->dispatchThreads(MTL::Size(kSimdWidth, 1, 1), MTL::Size(kSimdWidth, 1, 1));
+    enc.setComputePipelineState(p.moe_router);
+    enc.setBuffer(b.router_logits, 0, 0);
+    enc.setBuffer(b.router_probs, 0, 1);
+    enc.setBuffer(b.expert_ids, 0, 2);
+    enc.setBuffer(b.expert_w, 0, 3);
+    enc.setBytes(&router_args, sizeof(router_args), 4);
+    enc.dispatchThreads(MTL::Size(kSimdWidth, 1, 1), MTL::Size(kSimdWidth, 1, 1));
 
+    enc.group("experts");
     // The 8 chosen experts: ffn_moe_gate-N and ffn_moe_up-N (2048 -> 512, all on
     // hc_mixed-N.1), ffn_moe_swiglu-N, ffn_moe_down-N (512 -> 2048, each on its own swiglu).
     encode_experts(enc, p, weights, *w.exp_gate, b.expert_ids, b.ffn_mix.mixed, b.exp_gate, 0);
     encode_experts(enc, p, weights, *w.exp_up, b.expert_ids, b.ffn_mix.mixed, b.exp_up, 0);
-    enc->setComputePipelineState(p.swiglu);
-    enc->setBuffer(b.exp_gate, 0, 0);
-    enc->setBuffer(b.exp_up, 0, 1);
-    enc->setBuffer(b.exp_swiglu, 0, 2);
-    enc->setBytes(&exp_swiglu_args, sizeof(exp_swiglu_args), 3);
+    enc.setComputePipelineState(p.swiglu);
+    enc.setBuffer(b.exp_gate, 0, 0);
+    enc.setBuffer(b.exp_up, 0, 1);
+    enc.setBuffer(b.exp_swiglu, 0, 2);
+    enc.setBytes(&exp_swiglu_args, sizeof(exp_swiglu_args), 3);
     dispatch_elementwise(enc, kExpertsUsed * kExpertFf);
     encode_experts(enc, p, weights, *w.exp_down, b.expert_ids, b.exp_swiglu, b.exp_down, kExpertFf);
 
     // ffn_moe_weighted-N, ffn_moe_out-N, and ffn_out-N with the shared expert added.
-    enc->setComputePipelineState(p.moe_combine);
-    enc->setBuffer(b.exp_down, 0, 0);
-    enc->setBuffer(b.expert_w, std::size_t{kExpertsUsed + 2} * sizeof(float), 1);
-    enc->setBuffer(b.sh_gated, 0, 2);
-    enc->setBuffer(b.exp_weighted, 0, 3);
-    enc->setBuffer(b.moe_out, 0, 4);
-    enc->setBuffer(b.ffn_out, 0, 5);
-    enc->setBytes(&combine_args, sizeof(combine_args), 6);
+    enc.setComputePipelineState(p.moe_combine);
+    enc.setBuffer(b.exp_down, 0, 0);
+    enc.setBuffer(b.expert_w, std::size_t{kExpertsUsed + 2} * sizeof(float), 1);
+    enc.setBuffer(b.sh_gated, 0, 2);
+    enc.setBuffer(b.exp_weighted, 0, 3);
+    enc.setBuffer(b.moe_out, 0, 4);
+    enc.setBuffer(b.ffn_out, 0, 5);
+    enc.setBytes(&combine_args, sizeof(combine_args), 6);
     dispatch_elementwise(enc, kEmbd);
 
+    enc.group("blends");
     // l_last-N: the FFN output added into each stream, weighted by hc_inject-N.1.
-    enc->setComputePipelineState(p.hc_post);
-    enc->setBuffer(b.combined, 0, 0);
-    enc->setBuffer(b.ffn_out, 0, 1);
-    enc->setBuffer(b.ffn_mix.lo_inject, std::size_t{kLowRank} * sizeof(float), 2);
-    enc->setBuffer(b.out, 0, 3);
-    enc->setBytes(&post_args, sizeof(post_args), 4);
+    enc.setComputePipelineState(p.hc_post);
+    enc.setBuffer(b.combined, 0, 0);
+    enc.setBuffer(b.ffn_out, 0, 1);
+    enc.setBuffer(b.ffn_mix.lo_inject, std::size_t{kLowRank} * sizeof(float), 2);
+    enc.setBuffer(b.out, 0, 3);
+    enc.setBytes(&post_args, sizeof(post_args), 4);
     dispatch_elementwise(enc, kHc);
 }
 
 // One DeltaNet layer, from its input streams (in, only read) to layer.b.out.
-void encode_layer(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const Weights &weights,
+void encode_layer(Encoder &enc, const Pipelines &p, const Weights &weights,
                   const DeltaNetLayer &layer, MTL::Buffer *in, float eps) {
     const LayerBuffers &b = layer.b;
     encode_attn_blend(enc, p, weights, layer.w, b, in, eps);
@@ -1346,8 +1355,8 @@ void encode_layer(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const Wei
 }
 
 // One QSA layer, the same way.
-void encode_layer(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const Weights &weights,
-                  const QsaLayer &layer, MTL::Buffer *in, const QsaStep &t) {
+void encode_layer(Encoder &enc, const Pipelines &p, const Weights &weights, const QsaLayer &layer,
+                  MTL::Buffer *in, const QsaStep &t) {
     const LayerBuffers &b = layer.b;
     encode_attn_blend(enc, p, weights, layer.w, b, in, t.eps);
     encode_qsa(enc, p, weights, layer.qw, layer.qb, b, t);
@@ -1367,35 +1376,36 @@ void dump_hc_mix(qwen4::Dump &dump, int n, const HcMixBuffers &b) {
 }
 
 // The whole PLE step. in is l_last-0, the result goes to e.streams.
-void encode_ple(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const Weights &weights,
-                const Ple &e, MTL::Buffer *in, float eps) {
+void encode_ple(Encoder &enc, const Pipelines &p, const Weights &weights, const Ple &e,
+                MTL::Buffer *in, float eps) {
     const PleLookupArgs ple_lookup_args{kPleHeadDim};
     const NormArgs stream_norm_args{kEmbd, eps};
     const EltArgs stream_mul_args{kHc, 0.0F};
     const PleGateArgs ple_gate_args{kEmbd, 1.0F / std::sqrt(static_cast<float>(kEmbd)), kPleMinAbs};
     const PleConvArgs ple_conv_args{kHc};
     // build_ple's grouped_norm. RMS-norms each of the 4 streams on its own, then times w.
-    const auto encode_grouped_norm = [&](MTL::ComputeCommandEncoder *enc, const Tensor &w,
-                                         MTL::Buffer *from, MTL::Buffer *out) {
-        enc->setComputePipelineState(p.rms_norm);
-        enc->setBuffer(from, 0, 0);
-        enc->setBuffer(out, 0, 1);
-        enc->setBytes(&stream_norm_args, sizeof(stream_norm_args), 2);
-        enc->dispatchThreadgroups(MTL::Size(kStreams, 1, 1), MTL::Size(kNormThreads, 1, 1));
-        enc->setComputePipelineState(p.mul);
-        enc->setBuffer(out, 0, 0);
+    const auto encode_grouped_norm = [&](Encoder &enc, const Tensor &w, MTL::Buffer *from,
+                                         MTL::Buffer *out) {
+        enc.setComputePipelineState(p.rms_norm);
+        enc.setBuffer(from, 0, 0);
+        enc.setBuffer(out, 0, 1);
+        enc.setBytes(&stream_norm_args, sizeof(stream_norm_args), 2);
+        enc.dispatchThreadgroups(MTL::Size(kStreams, 1, 1), MTL::Size(kNormThreads, 1, 1));
+        enc.setComputePipelineState(p.mul);
+        enc.setBuffer(out, 0, 0);
         weights.bind(enc, w, 1);
-        enc->setBuffer(out, 0, 2);
-        enc->setBytes(&stream_mul_args, sizeof(stream_mul_args), 3);
+        enc.setBuffer(out, 0, 2);
+        enc.setBytes(&stream_mul_args, sizeof(stream_mul_args), 3);
         dispatch_elementwise(enc, kHc);
     };
 
+    enc.group("rest");
     // ple_embd: the 16 rows picked by the n-gram hash. Layer 1 reads it.
-    enc->setComputePipelineState(p.ple_lookup);
+    enc.setComputePipelineState(p.ple_lookup);
     weights.bind(enc, e.table, 0);
-    enc->setBuffer(e.row_ids, 0, 1);
-    enc->setBuffer(e.embd, 0, 2);
-    enc->setBytes(&ple_lookup_args, sizeof(ple_lookup_args), 3);
+    enc.setBuffer(e.row_ids, 0, 1);
+    enc.setBuffer(e.embd, 0, 2);
+    enc.setBytes(&ple_lookup_args, sizeof(ple_lookup_args), 3);
     dispatch_elementwise(enc, kPleEmbd);
 
     // Layer 1's PLE. The key (2048 -> 8192) and the value (2048 -> 2048) come from ple_embd,
@@ -1404,27 +1414,27 @@ void encode_ple(MTL::ComputeCommandEncoder *enc, const Pipelines &p, const Weigh
     encode_matvec(enc, p.matvec, weights, e.value_w, e.embd, e.value, kPleEmbd, kEmbd);
     encode_grouped_norm(enc, e.norm_key_w, e.key, e.key_norm);
     encode_grouped_norm(enc, e.norm_query_w, in, e.query);
-    enc->setComputePipelineState(p.ple_gate_value);
-    enc->setBuffer(e.key_norm, 0, 0);
-    enc->setBuffer(e.query, 0, 1);
-    enc->setBuffer(e.value, 0, 2);
-    enc->setBuffer(e.gate, 0, 3);
-    enc->setBuffer(e.gated, 0, 4);
-    enc->setBytes(&ple_gate_args, sizeof(ple_gate_args), 5);
-    enc->dispatchThreadgroups(MTL::Size(kStreams, 1, 1), MTL::Size(kNormThreads, 1, 1));
+    enc.setComputePipelineState(p.ple_gate_value);
+    enc.setBuffer(e.key_norm, 0, 0);
+    enc.setBuffer(e.query, 0, 1);
+    enc.setBuffer(e.value, 0, 2);
+    enc.setBuffer(e.gate, 0, 3);
+    enc.setBuffer(e.gated, 0, 4);
+    enc.setBytes(&ple_gate_args, sizeof(ple_gate_args), 5);
+    enc.dispatchThreadgroups(MTL::Size(kStreams, 1, 1), MTL::Size(kNormThreads, 1, 1));
 
     // ple_conv_out-1 from the normed gated value and PLE's own history, which moves on by
     // one. Then l_last-0 + (ple_gated_value-1 + ple_conv_out-1), the input of layer 1's blend.
     encode_grouped_norm(enc, e.norm_conv_w, e.gated, e.conv_in);
-    enc->setComputePipelineState(p.ple_conv);
-    enc->setBuffer(e.conv_in, 0, 0);
+    enc.setComputePipelineState(p.ple_conv);
+    enc.setBuffer(e.conv_in, 0, 0);
     weights.bind(enc, e.conv_w, 1);
-    enc->setBuffer(e.hist, 0, 2);
-    enc->setBuffer(in, 0, 3);
-    enc->setBuffer(e.gated, 0, 4);
-    enc->setBuffer(e.conv_out, 0, 5);
-    enc->setBuffer(e.streams, 0, 6);
-    enc->setBytes(&ple_conv_args, sizeof(ple_conv_args), 7);
+    enc.setBuffer(e.hist, 0, 2);
+    enc.setBuffer(in, 0, 3);
+    enc.setBuffer(e.gated, 0, 4);
+    enc.setBuffer(e.conv_out, 0, 5);
+    enc.setBuffer(e.streams, 0, 6);
+    enc.setBytes(&ple_conv_args, sizeof(ple_conv_args), 7);
     dispatch_elementwise(enc, kHc);
 }
 
@@ -1709,6 +1719,8 @@ struct Options {
     std::filesystem::path out;
     bool generate = false;
     bool ref_f16_inputs = false;
+    bool profile = false;
+    bool profile_kernels = false;
     std::optional<std::vector<std::uint32_t>> dump_layers; // empty for no dumps
 };
 
@@ -1744,6 +1756,9 @@ std::optional<Options> parse_options(std::span<char *const> args) {
     for (const std::string_view a : args.subspan(1)) {
         if (a == "--generate") {
             o.generate = true;
+        } else if (a == "--profile" || a == "--profile=kernels") {
+            o.profile = true;
+            o.profile_kernels = a != "--profile";
         } else if (a == "--ref-f16-inputs") {
             o.ref_f16_inputs = true;
         } else if (constexpr std::string_view kFlag = "--dump-layers="; a.starts_with(kFlag)) {
@@ -1771,8 +1786,10 @@ int run_bringup(int argc, char **argv) {
     const std::optional<Options> opts =
         parse_options(std::span(argv, static_cast<std::size_t>(argc)));
     if (!opts) {
-        std::fprintf(stderr, "usage: bringup model.gguf refs_dir out_dir"
-                             " [--generate | --ref-f16-inputs] [--dump-layers=0,3 | none]\n");
+        std::fprintf(
+            stderr,
+            "usage: bringup model.gguf refs_dir out_dir"
+            " [--generate | --ref-f16-inputs] [--dump-layers=0,3 | none] [--profile[=kernels]]\n");
         return 2;
     }
     const bool generate = opts->generate;
@@ -1832,8 +1849,17 @@ int run_bringup(int argc, char **argv) {
         return qwen4::die("no Metal device");
     }
     std::vector<MTL::ComputePipelineState *> pipelines; // all of them, to check and release
+    std::optional<qwen4::Profile> profile;
+    if (opts->profile) {
+        profile.emplace(device, opts->profile_kernels);
+    }
     const auto load = [&](const char *file, const char *kernel) {
-        return pipelines.emplace_back(qwen4::make_pipeline(device, file, kernel));
+        MTL::ComputePipelineState *pso =
+            pipelines.emplace_back(qwen4::make_pipeline(device, file, kernel));
+        if (profile) {
+            profile->name(pso, kernel);
+        }
+        return pso;
     };
     const Pipelines p{
         .embed = load("embed.metal", "embed_q8_0"),
@@ -1913,15 +1939,16 @@ int run_bringup(int argc, char **argv) {
     const HcMixWeights head_mix_w{weights, head_gamma, head_down, head_up, p.bf16_matvec, 0};
     std::uint32_t pos = 0;               // the current step's position
     MTL::Buffer *last_streams = nullptr; // the last layer's output
-    const qwen4::Encode encode = [&](MTL::ComputeCommandEncoder *enc) {
+    const std::function<void(Encoder &)> encode = [&](Encoder &enc) {
+        enc.group("rest");
         // Embedding: x, and the streams as 4 copies of it (hc_init).
-        enc->setComputePipelineState(p.embed);
+        enc.setComputePipelineState(p.embed);
         weights.bind(enc, *embd, 0);
-        enc->setBuffer(token, 0, 1);
-        enc->setBuffer(x, 0, 2);
-        enc->setBuffer(streams, 0, 3);
-        enc->setBytes(&embed_args, sizeof(embed_args), 4);
-        enc->dispatchThreads(MTL::Size(kEmbd, 1, 1), MTL::Size(256, 1, 1));
+        enc.setBuffer(token, 0, 1);
+        enc.setBuffer(x, 0, 2);
+        enc.setBuffer(streams, 0, 3);
+        enc.setBytes(&embed_args, sizeof(embed_args), 4);
+        enc.dispatchThreads(MTL::Size(kEmbd, 1, 1), MTL::Size(256, 1, 1));
 
         MTL::Buffer *in = streams; // each layer's input, the output of the one before
         for (std::size_t i = 0; i < n_layers; ++i) {
@@ -1944,6 +1971,7 @@ int run_bringup(int argc, char **argv) {
         // The output norm is the same blend without inject rows. Then the LM head, a vocab-long
         // matvec.
         encode_hc_mix(enc, p, head_mix_w, in, head_mix, eps);
+        enc.group("LM head");
         encode_matvec<8>(enc, p.matvec_r8, weights, output_w, head_mix.mixed, logits, kEmbd,
                          static_cast<std::uint32_t>(vocab));
     };
@@ -1978,6 +2006,9 @@ int run_bringup(int argc, char **argv) {
     std::chrono::duration<double, std::milli> decode_ms{0};
     double decode_gpu_ms = 0;
     for (std::size_t step = 0; step < n_steps; ++step) {
+        if (profile && step == ref.prompt.size()) {
+            profile->clear(); // the prompt's first steps read weights from the SSD
+        }
         const auto t0 = std::chrono::steady_clock::now();
         pos = static_cast<std::uint32_t>(step);
         if (step == tokens.size()) {
@@ -2007,7 +2038,7 @@ int run_bringup(int argc, char **argv) {
                 }
             }
         }
-        const double gpu_ms = qwen4::run(queue, encode);
+        const double gpu_ms = qwen4::run_encoder(queue, encode, profile ? &*profile : nullptr);
         if (gpu_ms < 0) {
             return 1;
         }
@@ -2026,6 +2057,9 @@ int run_bringup(int argc, char **argv) {
         const auto n = static_cast<double>(n_steps - ref.prompt.size());
         std::printf("decode: %.1f tok/s over %.0f tokens, %.2f ms per token, %.2f ms of it GPU\n",
                     n * 1e3 / decode_ms.count(), n, decode_ms.count() / n, decode_gpu_ms / n);
+    }
+    if (profile) {
+        profile->print();
     }
 
     for (MTL::Buffer *b : buffers) {
