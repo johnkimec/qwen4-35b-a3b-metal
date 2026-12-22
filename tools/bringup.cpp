@@ -1853,9 +1853,12 @@ int run_bringup(int argc, char **argv) {
     if (opts->profile) {
         profile.emplace(device, opts->profile_kernels);
     }
+    qwen4::AccessMap access; // what each pipeline reads and writes
     const auto load = [&](const char *file, const char *kernel) {
+        qwen4::Access a;
         MTL::ComputePipelineState *pso =
-            pipelines.emplace_back(qwen4::make_pipeline(device, file, kernel));
+            pipelines.emplace_back(qwen4::make_pipeline(device, file, kernel, &a));
+        access[pso] = a;
         if (profile) {
             profile->name(pso, kernel);
         }
@@ -2038,7 +2041,8 @@ int run_bringup(int argc, char **argv) {
                 }
             }
         }
-        const double gpu_ms = qwen4::run_encoder(queue, encode, profile ? &*profile : nullptr);
+        const double gpu_ms =
+            qwen4::run_encoder(queue, access, encode, profile ? &*profile : nullptr);
         if (gpu_ms < 0) {
             return 1;
         }

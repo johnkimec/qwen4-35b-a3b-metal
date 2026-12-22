@@ -19,10 +19,17 @@ int die(const char *what, const NS::Error *err = nullptr);
 // An NS::String from a C string. Autoreleased: needs a pool around it.
 NS::String *ns(const char *s);
 
+// Which buffer indices a kernel reads and which it writes, one bit each.
+struct Access {
+    std::uint32_t reads = 0;
+    std::uint32_t writes = 0;
+};
+
 // Reads src/kernels/<file>, compiles it, and builds the pipeline for the kernel function `kernel`.
 // Returns nullptr after printing why. The caller owns the pipeline: release() it.
+// access, if given, gets the buffers the kernel reads and writes.
 MTL::ComputePipelineState *make_pipeline(MTL::Device *device, const std::string &file,
-                                         const std::string &kernel);
+                                         const std::string &kernel, Access *access = nullptr);
 
 // Wraps memory the caller owns (an mmap) in a shared Metal buffer, without copying it.
 // `ptr` must be page-aligned and `bytes` whole pages. The memory must outlive the buffer.

@@ -1,9 +1,8 @@
 #include "encoder.h"
 
-#include "metal_util.h"
-
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 
@@ -110,89 +109,130 @@ void Profile::print() const {
     std::printf("%-52s %8.3f\n", "command buffer, with the profile's encoders", total_ms_ / runs_);
 }
 
-Encoder::Encoder(MTL::CommandBuffer *cb, Profile *profile) : cb_(cb), profile_(profile) {
-    if (profile_ == nullptr) {
-        enc_ = cb_->computeCommandEncoder();
-    }
-}
-
-void Encoder::group(const char *name) { group_ = name; }
-
-void Encoder::setComputePipelineState(const MTL::ComputePipelineState *pso) {
-    if (profile_ != nullptr) {
-        pso_ = pso;
-        return;
-    }
-    enc_->setComputePipelineState(pso);
-}
-
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the order of Metal's own call
 void Encoder::setBuffer(const MTL::Buffer *b, NS::UInteger offset, NS::UInteger index) {
-    if (profile_ != nullptr) {
-        buffers_[index] = {.buffer = b, .offset = offset};
-        bytes_.erase(index);
-        return;
-    }
-    enc_->setBuffer(b, offset, index);
+    Arg &arg = now_.args.at(index);
+    arg.buffer = b;
+    arg.offset = offset;
+    arg.length = 0;
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the order of Metal's own call
 void Encoder::setBytes(const void *bytes, NS::UInteger length, NS::UInteger index) {
-    if (profile_ != nullptr) {
-        const auto *p = static_cast<const std::uint8_t *>(bytes);
-        bytes_[index].assign(p, p + length);
-        buffers_.erase(index);
-        return;
+    Arg &arg = now_.args.at(index);
+    if (length > arg.bytes.size()) {
+        throw std::runtime_error("args struct over 64 bytes");
     }
-    enc_->setBytes(bytes, length, index);
+    std::memcpy(arg.bytes.data(), bytes, length);
+    arg.length = length;
 }
 
-void Encoder::before_dispatch(MTL::Size size) {
-    if (profile_ == nullptr) {
-        return;
+void Encoder::add(MTL::Size size, MTL::Size per_group, bool threads) {
+    const Access access = access_.at(now_.pso);
+    now_.used = access.reads | access.writes;
+    now_.size = size;
+    now_.per_group = per_group;
+    now_.threads = threads;
+    now_.group = group_;
+
+    const auto each_buffer = [&](const auto &f) {
+        for (std::size_t i = 0; i < kMaxIndex; ++i) {
+            const Arg &arg = now_.args.at(i);
+            if ((now_.used >> i & 1U) != 0 && arg.length == 0) {
+                f(free_[arg.buffer], (access.writes >> i & 1U) != 0);
+            }
+        }
+    };
+    std::size_t batch = 0;
+    each_buffer([&](const Free &b, bool writes) {
+        batch = std::max(batch, writes ? std::max(b.read, b.write) : b.read);
+    });
+    each_buffer([&](Free &b, bool writes) {
+        // A write holds back every later use, a read only later writes.
+        b.write = std::max(b.write, batch + 1);
+        if (writes) {
+            b.read = batch + 1;
+        }
+    });
+    if (batch >= batches_.size()) {
+        batches_.resize(batch + 1);
     }
-    std::string key = group_;
-    if (profile_->by_kernel_) {
-        key += " / " + profile_->names_[pso_] + " " + std::to_string(size.width) + "x" +
-               std::to_string(size.height);
-    }
-    if (enc_ == nullptr || profile_->by_kernel_ || key != open_key_) {
-        end();
-        enc_ = cb_->computeCommandEncoder(profile_->pass(key));
-        open_key_ = std::move(key);
-    }
-    enc_->setComputePipelineState(pso_);
-    for (const auto &[index, b] : buffers_) {
-        enc_->setBuffer(b.buffer, b.offset, index);
-    }
-    for (const auto &[index, b] : bytes_) {
-        enc_->setBytes(b.data(), b.size(), index);
-    }
+    batches_[batch].push_back(dispatches_.size());
+    dispatches_.push_back(now_);
 }
 
 void Encoder::dispatchThreads(MTL::Size threads, MTL::Size per_group) {
-    before_dispatch(threads);
-    enc_->dispatchThreads(threads, per_group);
+    add(threads, per_group, true);
 }
 
 void Encoder::dispatchThreadgroups(MTL::Size groups, MTL::Size per_group) {
-    before_dispatch(groups);
-    enc_->dispatchThreadgroups(groups, per_group);
+    add(groups, per_group, false);
 }
 
-void Encoder::end() {
-    if (enc_ != nullptr) {
-        enc_->endEncoding();
-        enc_ = nullptr;
+void Encoder::emit(MTL::ComputeCommandEncoder *enc, const Dispatch &d) {
+    enc->setComputePipelineState(d.pso);
+    for (std::size_t i = 0; i < kMaxIndex; ++i) {
+        const Arg &arg = d.args.at(i);
+        if ((d.used >> i & 1U) == 0) {
+            continue;
+        }
+        if (arg.length > 0) {
+            enc->setBytes(arg.bytes.data(), arg.length, i);
+        } else {
+            enc->setBuffer(arg.buffer, arg.offset, i);
+        }
+    }
+    if (d.threads) {
+        enc->dispatchThreads(d.size, d.per_group);
+    } else {
+        enc->dispatchThreadgroups(d.size, d.per_group);
     }
 }
 
-double run_encoder(MTL::CommandQueue *queue, const std::function<void(Encoder &)> &encode,
-                   Profile *profile) {
+void Encoder::encode(MTL::CommandBuffer *cb, Profile *profile) const {
+    if (profile == nullptr) {
+        auto *enc = cb->computeCommandEncoder(MTL::DispatchTypeConcurrent);
+        for (std::size_t i = 0; i < batches_.size(); ++i) {
+            if (i > 0) {
+                enc->memoryBarrier(MTL::BarrierScopeBuffers);
+            }
+            for (const std::size_t d : batches_[i]) {
+                emit(enc, dispatches_[d]);
+            }
+        }
+        enc->endEncoding();
+        return;
+    }
+    MTL::ComputeCommandEncoder *enc = nullptr;
+    std::string open_key; // what the open encoder is timed as
+    for (const Dispatch &d : dispatches_) {
+        std::string key = d.group;
+        if (profile->by_kernel_) {
+            key += " / " + profile->names_[d.pso] + " " + std::to_string(d.size.width) + "x" +
+                   std::to_string(d.size.height);
+        }
+        if (enc == nullptr || profile->by_kernel_ || key != open_key) {
+            if (enc != nullptr) {
+                enc->endEncoding();
+            }
+            enc = cb->computeCommandEncoder(profile->pass(key));
+            open_key = std::move(key);
+        }
+        emit(enc, d);
+    }
+    if (enc != nullptr) {
+        enc->endEncoding();
+    }
+}
+
+double run_encoder(MTL::CommandQueue *queue, const AccessMap &access,
+                   const std::function<void(Encoder &)> &encode, Profile *profile) {
     // note(johnkimec): the command buffer and the encoders are autoreleased, so a pool per run.
     NS::AutoreleasePool *pool = NS::AutoreleasePool::alloc()->init();
     MTL::CommandBuffer *cb = queue->commandBuffer();
-    Encoder enc(cb, profile);
+    Encoder enc(access);
     encode(enc);
-    enc.end();
+    enc.encode(cb, profile);
     cb->commit();
     cb->waitUntilCompleted();
     const bool ok = cb->status() == MTL::CommandBufferStatusCompleted;

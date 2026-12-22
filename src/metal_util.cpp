@@ -35,7 +35,7 @@ int die(const char *what, const NS::Error *err) {
 NS::String *ns(const char *s) { return NS::String::string(s, NS::UTF8StringEncoding); }
 
 MTL::ComputePipelineState *make_pipeline(MTL::Device *device, const std::string &file,
-                                         const std::string &kernel) {
+                                         const std::string &kernel, Access *access) {
     // note(johnkimec): QWEN4_KERNEL_DIR comes from CMake: src/kernels. read at runtime, so
     // editing a .metal file needs no rebuild.
     const std::string path = std::string(QWEN4_KERNEL_DIR) + "/" + file;
@@ -58,9 +58,27 @@ MTL::ComputePipelineState *make_pipeline(MTL::Device *device, const std::string 
         lib->release();
         return nullptr;
     }
-    MTL::ComputePipelineState *pso = device->newComputePipelineState(fn, &err);
+    MTL::AutoreleasedComputePipelineReflection reflection = nullptr;
+    MTL::ComputePipelineState *pso =
+        device->newComputePipelineState(fn, MTL::PipelineOptionBindingInfo, &reflection, &err);
     if (pso == nullptr) {
         die(("building the " + kernel + " pipeline").c_str(), err);
+    }
+    if (pso != nullptr && access != nullptr) {
+        // note(johnkimec): Metal reads this off the compiled kernel. a `device const` pointer is
+        // read only, any other device pointer counts as read and written.
+        const NS::Array *bindings = reflection->bindings();
+        for (NS::UInteger i = 0; i < bindings->count(); ++i) {
+            const auto *b = bindings->object<MTL::Binding>(i);
+            if (b->type() != MTL::BindingTypeBuffer || !b->isUsed()) {
+                continue;
+            }
+            const std::uint32_t bit = 1U << b->index();
+            access->reads |= bit;
+            if (b->access() != MTL::BindingAccessReadOnly) {
+                access->writes |= bit;
+            }
+        }
     }
     // note(johnkimec): the pipeline keeps what it needs, so the library and function can go.
     fn->release();
