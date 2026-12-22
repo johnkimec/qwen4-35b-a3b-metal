@@ -142,14 +142,14 @@ constexpr float kPleMinAbs = 1e-6F; // clamp under the gate's square root, build
 // With --generate the prompt is read in batches of this many tokens. What is left goes in one
 // smaller batch, or one token at a time if it is less than kBatchMin.
 //
-// note(johnkimec): more tokens share more experts. of the 8 places of a run 3.2 are filled with 32
-// tokens, 4.1 with 64, 5.0 with 128 and 5.9 with 256.
+// note(johnkimec): more tokens share more experts. an expert used in a batch has 3.6 choices on
+// average with 32 tokens, 5.3 with 64, 8.0 with 128 and 12.2 with 256.
 constexpr std::uint32_t kBatch = 256;
 constexpr std::uint32_t kBatchStep = 32; // tokens per matmul threadgroup
 // note(johnkimec): a batch of 4 takes as long as 4 tokens one at a time, about 100 ms as the first
 // of a prompt, and one of 5 or more is faster.
 constexpr std::uint32_t kBatchMin = 5;
-constexpr std::uint32_t kMaxRun = 8; // choices of one expert taken together, as in q4k_matvec.metal
+constexpr std::uint32_t kMaxRun = 32; // most choices of one expert in a run, see q4k_matvec.metal
 // note(johnkimec): only the last batch of a prompt is smaller. so every batch starts at a multiple
 // of kBatch, where an indexer block starts, and all its tokens have the same number of active
 // cells.
