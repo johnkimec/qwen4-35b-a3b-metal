@@ -86,3 +86,64 @@ kernel void ple_gate(device const float* key   [[buffer(0)]],
         gated[first + i] = value[i] * g;
     }
 }
+
+// Same layout as PleConvArgs in tools/bringup.cpp.
+struct PleConvArgs {
+    uint n_channels; // all streams end to end
+};
+
+constant uint kDilation = 3; // qwen4exp.ple.ngram_size
+constant uint kHist = 9;     // inputs kept per channel, (4 taps - 1) x kDilation
+
+// A bf16 is the top 16 bits of a float, so widening one is a shift.
+inline float bf16_to_float(ushort u) {
+    return as_type<float>(uint(u) << 16);
+}
+
+// a + (b + c), added in that order.
+// note(johnkimec): Metal's default fast math regroups this to (a + b) + c (seen against NumPy).
+// llama.cpp adds in two ops, which cannot be regrouped.
+inline float add_right_first(float a, float b, float c) {
+#pragma METAL fp math_mode(safe)
+    return a + (b + c);
+}
+
+// The dilated causal convolution over each channel c, then silu, then the sum into the streams.
+//   acc    = hist[c][0] w[c][0] + hist[c][3] w[c][1] + hist[c][6] w[c][2] + x[c] w[c][3]
+//   out[c] = silu(acc)
+//   sum[c] = streams[c] + (gated[c] + out[c])
+// hist holds the 9 inputs before this token per channel, oldest first, and is moved on by one in
+// place. So the taps read the tokens 9, 6 and 3 back and the current one. x is the normed gated
+// value, w is ple_conv1d (BF16), 4 taps per channel. One thread per channel, so each thread owns
+// its history row.
+// note(johnkimec): the taps are summed from the oldest, as kernel_conv_2d_dw does in
+// ggml-metal/kernels/conv.metal.
+kernel void ple_conv(device const float* x       [[buffer(0)]],
+                     device const ushort* w      [[buffer(1)]],
+                     device float* hist          [[buffer(2)]],
+                     device const float* streams [[buffer(3)]],
+                     device const float* gated   [[buffer(4)]],
+                     device float* out           [[buffer(5)]],
+                     device float* sum           [[buffer(6)]],
+                     constant PleConvArgs& a     [[buffer(7)]],
+                     uint c [[thread_position_in_grid]]) {
+    if (c >= a.n_channels) {
+        return;
+    }
+    device float* h = hist + ulong(c) * kHist;
+    device const ushort* wc = w + ulong(c) * 4;
+    const float xc = x[c];
+    float acc = 0.0f;
+    for (uint k = 0; k < 3; ++k) {
+        acc += h[k * kDilation] * bf16_to_float(wc[k]);
+    }
+    acc += xc * bf16_to_float(wc[3]);
+    const float v = acc / (1.0f + exp(-acc));
+    out[c] = v;
+    sum[c] = add_right_first(streams[c], gated[c], v);
+
+    for (uint k = 0; k + 1 < kHist; ++k) {
+        h[k] = h[k + 1];
+    }
+    h[kHist - 1] = xc;
+}
