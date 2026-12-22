@@ -115,8 +115,8 @@ real-check: release
 long-check:
 	$(MAKE) real-check PROMPTS=long
 
-# Reading the prompt 32 tokens at a time (--batch) against one at a time. The tiny model's logits
-# after prompts of 288 tokens (9 whole batches) and 300 (12 more tokens on their own) must be within
+# Reading the prompt in batches (--batch) against one token at a time. The tiny model's logits after
+# prompts of 288 tokens (whole batches only) and 300 (12 more tokens on their own) must be within
 # rel 1e-4, then the real model must still give llama.cpp's tokens on all 4 prompts.
 # note(johnkimec): against our own one-token path, since llama.cpp rounds differently in batches.
 batch-check: release

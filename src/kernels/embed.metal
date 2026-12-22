@@ -36,8 +36,8 @@ kernel void embed_q8_0(device const block_q8_0* table [[buffer(0)]],
     }
 }
 
-// The embeddings of 32 tokens, each as its 4 equal streams, for reading a prompt in batches. One
-// thread per number of one stream.
+// The embeddings of a batch of tokens, each as its 4 equal streams, for reading a prompt in batches.
+// One thread per number of one stream.
 kernel void embed_batch(device const block_q8_0* table [[buffer(0)]],
                         device const uint* tokens      [[buffer(1)]],
                         device float* streams          [[buffer(2)]],

@@ -347,7 +347,7 @@ kernel void attn_gate(device const float* x    [[buffer(0)]],
     y[i] = x[i] * s;
 }
 
-// The steps below are for a batch of 32 tokens at positions pos to pos + 31. Every buffer but the
+// The steps below are for a batch of tokens, the first at position pos. Every buffer but the
 // caches holds one token after the other.
 
 // Same layout as RopeBatchArgs in tools/bringup.cpp.

@@ -1,4 +1,4 @@
-// Matrix x 32 vectors, Y = X W^T, for reading a prompt in batches of 32 tokens. W is a GGUF Q8_0,
+// Matrix x many vectors, Y = X W^T, for reading a prompt in batches of tokens. W is a GGUF Q8_0,
 // BF16 or F32 matrix, X and Y are float with one row per token.
 #include <metal_stdlib>
 using namespace metal;
@@ -54,10 +54,10 @@ struct RowF32 {
     }
 };
 
-// One threadgroup per 32 rows of W, for all 32 tokens. Its SIMD groups share the columns, each
-// takes an equal stretch of them, and their results are added at the end. Per turn each lane
-// unpacks 32 weights of its own row into threadgroup memory, then 8x8 matrix products add those 32
-// columns to the SIMD group's 32 x 32 result.
+// One threadgroup per 32 rows of W (grid x) and 32 tokens (grid y). Its SIMD groups share the
+// columns, each takes an equal stretch of them, and their results are added at the end. Per turn
+// each lane unpacks 32 weights of its own row into threadgroup memory, then 8x8 matrix products add
+// those 32 columns to the SIMD group's 32 x 32 result.
 // note(johnkimec): the weights are read once for 32 tokens. one token at a time reads them 32
 // times, and that is where most of its time goes.
 // note(johnkimec): 8 SIMD groups per threadgroup, so that a matrix with few rows still fills the
@@ -72,9 +72,9 @@ kernel void matmul(device const char* w     [[buffer(0)]],
                    device const float* x    [[buffer(1)]],
                    device float* y          [[buffer(2)]],
                    constant MatvecArgs& a   [[buffer(3)]],
-                   uint group     [[threadgroup_position_in_grid]],
+                   uint2 group    [[threadgroup_position_in_grid]],
                    uint tid       [[thread_index_in_threadgroup]],
-                   uint n_threads [[threads_per_threadgroup]],
+                   uint2 threads  [[threads_per_threadgroup]],
                    uint sg        [[simdgroup_index_in_threadgroup]],
                    uint lane      [[thread_index_in_simdgroup]]) {
     constexpr uint kN = 32; // rows, tokens and columns per turn
@@ -83,7 +83,9 @@ kernel void matmul(device const char* w     [[buffer(0)]],
     // group, so 8 of them fill the 32 KB a threadgroup may have.
     threadgroup float shared[kSg * kN * kN];
     threadgroup float* part = shared + sg * kN * kN;
-    const uint row0 = group * kN;
+    const uint row0 = group.x * kN;
+    x += ulong(group.y * kN) * a.n_in;
+    y += ulong(group.y * kN) * a.n_rows;
     // Rows past the end repeat the last one and are not written.
     device const char* wr = w + ulong(min(row0 + lane, a.n_rows - 1)) * Row::row_bytes(a.n_in);
 
@@ -124,7 +126,7 @@ kernel void matmul(device const char* w     [[buffer(0)]],
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < kN * kN; i += n_threads) {
+    for (uint i = tid; i < kN * kN; i += threads.x) {
         float sum = shared[i];
         UNROLL for (uint k = 1; k < kSg; ++k) {
             sum += shared[k * kN * kN + i];

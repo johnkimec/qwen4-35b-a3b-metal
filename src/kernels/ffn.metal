@@ -200,7 +200,7 @@ struct OrderArgs {
     uint max_run; // most choices per run
 };
 
-// The 256 expert choices of a batch (32 tokens x 8 slots) put in order of expert, so that
+// The expert choices of a batch (tokens x 8 slots) put in order of expert, so that
 // q4k_experts_batch can take tokens with the same expert together. order[r] is the choice at place
 // r, token x 8 + slot. run[r] is how many choices from place r on form one run of at most max_run
 // with the same expert, or 0 if r is not the start of a run. One thread per choice.

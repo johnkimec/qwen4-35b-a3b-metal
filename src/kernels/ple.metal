@@ -148,7 +148,7 @@ kernel void ple_conv(device const float* x       [[buffer(0)]],
     h[kHist - 1] = xc;
 }
 
-// The two steps of PLE that are not plain matrix products or norms, for a batch of 32 tokens. Every
+// The two steps of PLE that are not plain matrix products or norms, for a batch of tokens. Every
 // buffer but the history holds one token after the other.
 
 // ple_gate, without its own output. One threadgroup per token and stream.
@@ -187,34 +187,40 @@ kernel void ple_gate_batch(device const float* key   [[buffer(0)]],
     }
 }
 
-// ple_conv, only the final sum. One thread per channel takes the 32 tokens in order.
-kernel void ple_conv_batch(device const float* x       [[buffer(0)]],
-                           device const ushort* w      [[buffer(1)]],
-                           device float* hist          [[buffer(2)]],
-                           device const float* streams [[buffer(3)]],
-                           device const float* gated   [[buffer(4)]],
-                           device float* sum           [[buffer(5)]],
-                           constant PleConvArgs& a     [[buffer(6)]],
+// Same layout as PleConvBatchArgs in tools/bringup.cpp.
+struct PleConvBatchArgs {
+    uint n_tokens;
+    uint n_channels; // all streams end to end
+};
+
+// ple_conv, only the final sum. One thread per channel takes the tokens in order.
+kernel void ple_conv_batch(device const float* x         [[buffer(0)]],
+                           device const ushort* w        [[buffer(1)]],
+                           device float* hist            [[buffer(2)]],
+                           device const float* streams   [[buffer(3)]],
+                           device const float* gated     [[buffer(4)]],
+                           device float* sum             [[buffer(5)]],
+                           constant PleConvBatchArgs& a  [[buffer(6)]],
                            uint c [[thread_position_in_grid]]) {
-    constexpr uint kBatch = 32;
     device float* h = hist + ulong(c) * kHist;
-    float in[kHist + kBatch]; // the 9 inputs before the batch, then the batch's own
+    float in[kHist + 1]; // the 9 inputs before the token, then its own
     for (uint k = 0; k < kHist; ++k) {
         in[k] = h[k];
     }
-    for (uint t = 0; t < kBatch; ++t) {
-        in[kHist + t] = x[t * a.n_channels + c];
-    }
-    for (uint t = 0; t < kBatch; ++t) {
+    for (uint t = 0; t < a.n_tokens; ++t) {
+        const uint i = t * a.n_channels + c;
+        in[kHist] = x[i];
         float acc = 0.0f;
         for (uint k = 0; k < 4; ++k) {
-            acc += in[t + k * kDilation] * bf16_to_float(w[ulong(c) * 4 + k]);
+            acc += in[k * kDilation] * bf16_to_float(w[ulong(c) * 4 + k]);
         }
         const float v = acc / (1.0f + exp(-acc));
-        const uint i = t * a.n_channels + c;
         sum[i] = add_right_first(streams[i], gated[i], v);
+        for (uint k = 0; k < kHist; ++k) {
+            in[k] = in[k + 1];
+        }
     }
     for (uint k = 0; k < kHist; ++k) {
-        h[k] = in[kBatch + k];
+        h[k] = in[k];
     }
 }
