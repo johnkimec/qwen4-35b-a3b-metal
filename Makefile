@@ -118,14 +118,14 @@ long-check:
 	$(MAKE) real-check PROMPTS=long
 
 # Reading the prompt in batches (the default) against one token at a time, on the tiny model, all
-# within rel 1e-4. Prompts of 259 tokens (256 in a batch, 3 on their own), 266, 267 and 271 (2, 2
-# and 3 indexer blocks and a rest), 288, 299 and 300. Then the real model must still give
-# llama.cpp's tokens on all 4 prompts.
+# within rel 1e-4. Prompts of 259, 266, 267, 271, 288, 299 and 300 tokens in one batch (all but 288
+# and 300 leave an indexer block open), 515 (512 in a batch, 3 on their own) and 525 (512 and 13).
+# Then the real model must still give llama.cpp's tokens on all 4 prompts.
 # note(johnkimec): against our own one-token path, since llama.cpp rounds differently in batches.
 # note(johnkimec): the indexer's pooled keys are compared too, as the first generated token reads
 # them. the logits cannot show an error there while the mask keeps every block.
 batch-check: release
-	@set -e; for n in 259 266 267 271 288 299 300; do \
+	@set -e; for n in 259 266 267 271 288 299 300 515 525; do \
 	  ref=refs/tiny-batch-$$n; out=out/tiny-batch-$$n; \
 	  if [ ! -f $$ref/manifest.json ]; then \
 	    head -n $$n refs/real-long/tokens.txt > out/tokens-$$n.txt; \

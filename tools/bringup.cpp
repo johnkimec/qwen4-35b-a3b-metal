@@ -142,18 +142,20 @@ constexpr float kPleMinAbs = 1e-6F; // clamp under the gate's square root, build
 // With --generate the prompt is read in batches of this many tokens. What is left goes in one
 // smaller batch, or one token at a time if it is less than kBatchMin.
 //
-// note(johnkimec): more tokens share more experts. an expert used in a batch has 3.6 choices on
-// average with 32 tokens, 5.3 with 64, 8.0 with 128 and 12.2 with 256.
-constexpr std::uint32_t kBatch = 256;
+// note(johnkimec): more tokens share more experts. an expert used in a batch has 11.7 choices on
+// average with 256 tokens and 19.1 with 512, on a prompt of 1048 tokens.
+constexpr std::uint32_t kBatch = 512;
 constexpr std::uint32_t kBatchStep = 32; // tokens per matmul threadgroup
 // note(johnkimec): a batch of 4 takes as long as 4 tokens one at a time, about 100 ms as the first
 // of a prompt, and one of 5 or more is faster.
 constexpr std::uint32_t kBatchMin = 5;
 constexpr std::uint32_t kMaxRun = 32; // most choices of one expert in a run, see q4k_matvec.metal
 // note(johnkimec): only the last batch of a prompt is smaller. so every batch starts at a multiple
-// of kBatch, where an indexer block starts, and all its tokens have the same number of active
-// cells.
-static_assert(kCellStep % kBatch == 0 && kBatch % kBatchStep == 0 && kBatch % kIdxBlock == 0);
+// of kBatch, where an indexer block and a step of cells start. all its tokens get the active cells
+// of its last one. for the earlier tokens the cells after their own add nothing, see
+// qsa_attn_batch.
+static_assert(kBatch % kCellStep == 0 && kCells % kBatch == 0);
+static_assert(kBatch % kBatchStep == 0 && kBatch % kIdxBlock == 0);
 
 constexpr std::size_t kDumpAllLayers = 4; // the tiny model's, dumped if not told otherwise
 
