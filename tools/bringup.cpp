@@ -4,10 +4,16 @@
 //   build/release/bin/bringup models/tiny/tiny-Q4_K_M.gguf refs/tiny-metal out/tiny
 //   uv run python reference/compare_dump.py out/tiny refs/tiny-metal
 //   build/release/bin/bringup model.gguf refs_dir out_dir --generate
+//   build/release/bin/bringup model.gguf refs_dir out_dir --ref-f16-inputs
+// make tiny-check runs the last two on the tiny model.
 //
 // Feeds the same input tokens as the reference (the prompt, then the generated tokens, from
 // refs/tiny-metal/manifest.json), one per step. With --generate only the prompt is fed, then the
 // engine's own greedy tokens, which must equal the reference's.
+//
+// The QSA layer rounds six tensors to f16, as the reference does. With --ref-f16-inputs the
+// reference's own values are rounded instead of the engine's, so an input error of 1e-6 cannot
+// become a different f16 value. The engine's six are still dumped.
 //
 // Runs the whole tiny model: the embedding, the n-gram embedding (build_inp_ple in llama.cpp's
 // src/models/qwen4exp.cpp), layers 0 to 3, the final mix and the LM head. A layer is the attention
@@ -657,6 +663,17 @@ struct DeltaNetBuffers {
     MTL::Buffer *final_out;
 };
 
+// The tensors a QSA block rounds to f16, as the kernels that round them read them. The engine's own
+// buffers, or the reference's values with --ref-f16-inputs.
+struct F16Inputs {
+    MTL::Buffer *q;        // Qcur, rounded in qsa_attn
+    MTL::Buffer *k;        // Kcur.1, rounded into the K cache
+    MTL::Buffer *v;        // Vcur, rounded into the V cache
+    MTL::Buffer *idx_raw;  // indexer_k_raw, rounded into the indexer cache
+    MTL::Buffer *idx_pool; // indexer_pool_k_new, the same
+    MTL::Buffer *idx_q;    // indexer_q, rounded in indexer_score
+};
+
 // What a QSA block writes, its two caches included.
 struct QsaBuffers {
     MTL::Buffer *q_full;   // Qcur_full, 16 x (256 query + 256 gate)
@@ -689,6 +706,7 @@ struct QsaBuffers {
     MTL::Buffer *pregate;  // attn_pregate
     MTL::Buffer *gate_sig; // gate_sigmoid
     MTL::Buffer *gated;    // attn_gated
+    F16Inputs f16;
 };
 
 DeltaNetBuffers deltanet_buffers(const NewFloats &floats) {
@@ -710,7 +728,7 @@ DeltaNetBuffers deltanet_buffers(const NewFloats &floats) {
 }
 
 QsaBuffers qsa_buffers(const NewFloats &floats) {
-    return QsaBuffers{
+    QsaBuffers b{
         .q_full = floats(kQFull),
         .q = floats(kAttnOut),
         .gate = floats(kAttnOut),
@@ -740,7 +758,41 @@ QsaBuffers qsa_buffers(const NewFloats &floats) {
         .pregate = floats(kAttnOut),
         .gate_sig = floats(kAttnOut),
         .gated = floats(kAttnOut),
+        .f16 = {},
     };
+    b.f16 = {.q = b.q_rope,
+             .k = b.k_rope,
+             .v = b.v,
+             .idx_raw = b.idx_raw,
+             .idx_pool = b.idx_new,
+             .idx_q = b.idx_q};
+    return b;
+}
+
+// Buffers of their own for the reference's values.
+F16Inputs f16_input_buffers(const NewFloats &floats) {
+    return F16Inputs{
+        .q = floats(kAttnOut),
+        .k = floats(kKv),
+        .v = floats(kKv),
+        .idx_raw = floats(kIdxDim),
+        .idx_pool = floats(kIdxDim),
+        .idx_q = floats(kIdxQuery),
+    };
+}
+
+// Fills them with layer n's tensors from one step of the reference.
+void load_f16_inputs(const std::filesystem::path &step_dir, int n, const F16Inputs &in) {
+    const auto load = [&](const char *name, const char *repeat, MTL::Buffer *b, std::size_t count) {
+        const std::string file = qwen4::layer_name(name, n) + repeat + ".npy";
+        qwen4::read_npy(step_dir / file, std::span(static_cast<float *>(b->contents()), count));
+    };
+    load("Qcur", "", in.q, kAttnOut);
+    load("Kcur", ".1", in.k, kKv);
+    load("Vcur", "", in.v, kKv);
+    load("indexer_k_raw", "", in.idx_raw, kIdxDim);
+    load("indexer_pool_k_new", "", in.idx_pool, kIdxDim);
+    load("indexer_q", "", in.idx_q, kIdxQuery);
 }
 
 LayerBuffers layer_buffers(const NewFloats &floats) {
@@ -1014,7 +1066,7 @@ void encode_indexer(MTL::ComputeCommandEncoder *enc, const Pipelines &p, MTL::Bu
 
     // indexer_k_raw-N, stored with an empty pooled slot after it.
     encode_matvec(enc, p.bf16_matvec, weights, w.idx_k->offset, x, b.idx_raw, kEmbd, kIdxDim);
-    encode_store(enc, p, b.idx_raw, b.idx_cache, pos * 2 * kIdxDim, kIdxDim, kIdxDim);
+    encode_store(enc, p, b.f16.idx_raw, b.idx_cache, pos * 2 * kIdxDim, kIdxDim, kIdxDim);
 
     // indexer_pool_k_new-N: the mean of the block's raw keys, normed (norm-N.3) and turned to the
     // position of its first token. Stored with its last token.
@@ -1026,7 +1078,7 @@ void encode_indexer(MTL::ComputeCommandEncoder *enc, const Pipelines &p, MTL::Bu
     encode_head_norm(enc, p, weights, *w.idx_k_norm, b.idx_mean, b.idx_norm, b.idx_normed, 1,
                      kIdxDim, eps);
     encode_rope(enc, p, b.idx_normed, b.idx_new, 1, kIdxDim, freq_base, first);
-    encode_store(enc, p, b.idx_new, b.idx_cache, ((2 * slot) + 1) * kIdxDim, kIdxDim);
+    encode_store(enc, p, b.f16.idx_pool, b.idx_cache, ((2 * slot) + 1) * kIdxDim, kIdxDim);
 
     // indexer_k-N: the pooled keys, one row per block.
     enc->setComputePipelineState(p.indexer_gather);
@@ -1043,7 +1095,7 @@ void encode_indexer(MTL::ComputeCommandEncoder *enc, const Pipelines &p, MTL::Bu
 
     // indexer_score-N, then indexer_sel-N, which kq_mask_qsa-N repeats.
     enc->setComputePipelineState(p.indexer_score);
-    enc->setBuffer(b.idx_q, 0, 0);
+    enc->setBuffer(b.f16.idx_q, 0, 0);
     enc->setBuffer(b.idx_k, 0, 1);
     enc->setBuffer(b.score, 0, 2);
     enc->setBytes(&args, sizeof(args), 3);
@@ -1084,12 +1136,12 @@ void encode_qsa(MTL::ComputeCommandEncoder *enc, const Pipelines &p, MTL::Buffer
     encode_rope(enc, p, b.k_normed, b.k_rope, kKvHeads, kAttnDim, freq_base, pos);
 
     // This token's row of the K/V cache, then attn_pregate-N over the rows the mask keeps.
-    encode_store(enc, p, b.k_rope, b.k_cache, pos * kKv, kKv);
-    encode_store(enc, p, b.v, b.v_cache, pos * kKv, kKv);
+    encode_store(enc, p, b.f16.k, b.k_cache, pos * kKv, kKv);
+    encode_store(enc, p, b.f16.v, b.v_cache, pos * kKv, kKv);
     const AttnArgs attn_args{kQHeads, kKvHeads, kAttnDim, kCells,
                              1.0F / std::sqrt(static_cast<float>(kAttnDim))};
     enc->setComputePipelineState(p.qsa_attn);
-    enc->setBuffer(b.q_rope, 0, 0);
+    enc->setBuffer(b.f16.q, 0, 0);
     enc->setBuffer(b.k_cache, 0, 1);
     enc->setBuffer(b.v_cache, 0, 2);
     enc->setBuffer(b.mask, 0, 3);
@@ -1400,13 +1452,50 @@ bool print_generated(const std::vector<std::uint32_t> &next, const RefTokens &re
     return same == ref.generated.size();
 }
 
+// The command line.
+struct Options {
+    std::string model;
+    std::filesystem::path refs;
+    std::filesystem::path out;
+    bool generate = false;
+    bool ref_f16_inputs = false;
+};
+
+// nullopt if the arguments are wrong.
+std::optional<Options> parse_options(std::span<char *const> args) {
+    Options o;
+    std::vector<std::string> paths;
+    for (const std::string_view a : args.subspan(1)) {
+        if (a == "--generate") {
+            o.generate = true;
+        } else if (a == "--ref-f16-inputs") {
+            o.ref_f16_inputs = true;
+        } else if (a.starts_with("--")) {
+            return std::nullopt;
+        } else {
+            paths.emplace_back(a);
+        }
+    }
+    // note(johnkimec): not both. the reference's values only fit the reference's own tokens.
+    if (paths.size() != 3 || (o.generate && o.ref_f16_inputs)) {
+        return std::nullopt;
+    }
+    o.model = paths[0];
+    o.refs = paths[1];
+    o.out = paths[2];
+    return o;
+}
+
 int run_bringup(int argc, char **argv) {
-    const bool generate = argc == 5 && std::string_view(argv[4]) == "--generate";
-    if (argc != 4 && !generate) {
-        std::fprintf(stderr, "usage: bringup model.gguf refs_dir out_dir [--generate]\n");
+    const std::optional<Options> opts =
+        parse_options(std::span(argv, static_cast<std::size_t>(argc)));
+    if (!opts) {
+        std::fprintf(stderr, "usage: bringup model.gguf refs_dir out_dir"
+                             " [--generate | --ref-f16-inputs]\n");
         return 2;
     }
-    const RefTokens ref = read_tokens(std::filesystem::path(argv[2]) / "manifest.json");
+    const bool generate = opts->generate;
+    const RefTokens ref = read_tokens(opts->refs / "manifest.json");
     if (ref.prompt.empty() || (generate && ref.generated.empty())) {
         return qwen4::die("the manifest has no prompt or no generated tokens");
     }
@@ -1422,7 +1511,7 @@ int run_bringup(int argc, char **argv) {
         tokens.insert(tokens.end(), ref.generated.begin(),
                       ref.generated.begin() + static_cast<std::ptrdiff_t>(n_steps - tokens.size()));
     }
-    const File f = File::open(argv[1]);
+    const File f = File::open(opts->model);
     if (f.get_string("general.architecture") != "qwen4exp" ||
         f.get_uint("qwen4exp.embedding_length") != kEmbd ||
         f.get_uint("qwen4exp.hyper_connection.count") != kStreams ||
@@ -1578,7 +1667,10 @@ int run_bringup(int argc, char **argv) {
     MTL::Buffer *ple_streams = floats(kHc);
     DeltaNetLayer layer1 = make_deltanet_layer(f, 1, floats);
     DeltaNetLayer layer2 = make_deltanet_layer(f, 2, floats);
-    const QsaLayer layer3 = make_qsa_layer(f, 3, floats);
+    QsaLayer layer3 = make_qsa_layer(f, 3, floats);
+    if (opts->ref_f16_inputs) {
+        layer3.qb.f16 = f16_input_buffers(floats);
+    }
     const HcMixBuffers head_mix = mix_buffers(floats); // norm, hc_norm, hc_gate, result_norm
     MTL::Buffer *logits = floats(static_cast<std::uint32_t>(vocab));
     if (std::ranges::find(buffers, nullptr) != buffers.end()) {
@@ -1673,7 +1765,7 @@ int run_bringup(int argc, char **argv) {
                          static_cast<std::uint32_t>(vocab));
     };
 
-    qwen4::Dump dump(argv[3]);
+    qwen4::Dump dump(opts->out);
     std::vector<float> ple_state_at(std::size_t{kHc} * kPleHist);
     std::vector<std::uint32_t> next; // the greedy token after each step
     for (std::size_t step = 0; step < n_steps; ++step) {
@@ -1691,6 +1783,10 @@ int run_bringup(int argc, char **argv) {
         copy_states(layer1);
         copy_states(layer2);
         std::memcpy(ple_state_at.data(), ple_hist->contents(), ple_state_at.size() * sizeof(float));
+        if (opts->ref_f16_inputs) {
+            load_f16_inputs(opts->refs / qwen4::step_name(static_cast<int>(step)), layer3.n,
+                            layer3.qb.f16);
+        }
         if (qwen4::run(queue, encode) < 0) {
             return 1;
         }
@@ -1724,7 +1820,7 @@ int run_bringup(int argc, char **argv) {
         const std::span<const float> row(data(logits), vocab);
         next.push_back(static_cast<std::uint32_t>(std::ranges::max_element(row) - row.begin()));
     }
-    std::printf("wrote %zu steps to %s\nnext tokens:", n_steps, argv[3]);
+    std::printf("wrote %zu steps to %s\nnext tokens:", n_steps, opts->out.c_str());
     for (const std::uint32_t t : next) {
         std::printf(" %u", t);
     }

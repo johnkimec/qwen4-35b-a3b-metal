@@ -3,7 +3,7 @@ BUILD_DIR := build/debug
 PYTHON_DIRS := src tests background
 
 .PHONY: check format-check lint typecheck build format lint-fix \
-	format-check-python format-check-cpp lint-python lint-cpp release clean hf-check
+	format-check-python format-check-cpp lint-python lint-cpp release clean hf-check tiny-check
 
 check: format-check lint typecheck
 
@@ -71,3 +71,21 @@ hf-check:
 	$(DUMP_LLAMA) -m models/tiny/tiny-bf16.gguf -o refs/tiny-bf16 --tokens refs/tiny/tokens.txt -n 16 -ngl 99
 	$(UV) python reference/dump_hf.py --ref refs/tiny-bf16 -o refs/tiny-hf
 	$(UV) python reference/compare.py refs/tiny-hf refs/tiny-bf16
+
+BRINGUP := build/release/bin/bringup
+TINY := models/tiny/tiny-Q4_K_M.gguf
+
+# llama.cpp's own greedy tokens on the metal backend, for bringup --generate. refs/tiny-metal is fed
+# the CPU run's tokens instead. No tensors are kept, only the logits.
+refs/tiny-metal-greedy/manifest.json:
+	$(DUMP_LLAMA) -m $(TINY) -o refs/tiny-metal-greedy --tokens refs/tiny/tokens.txt -n 16 -ngl 99 --filter '^$$'
+
+# The regression test. All 4720 tensors of the tiny model within the limits, with the reference's
+# values at the f16 roundings, then 16 greedy tokens from the engine on its own.
+# note(johnkimec): the dumps go to folders of their own, removed first, so a tensor the engine no
+# longer writes cannot be graded from an older run.
+tiny-check: release refs/tiny-metal-greedy/manifest.json
+	rm -rf out/tiny-ref-f16 out/tiny-greedy
+	$(BRINGUP) $(TINY) refs/tiny-metal out/tiny-ref-f16 --ref-f16-inputs
+	$(UV) python reference/compare_dump.py out/tiny-ref-f16 refs/tiny-metal --all
+	$(BRINGUP) $(TINY) refs/tiny-metal-greedy out/tiny-greedy --generate

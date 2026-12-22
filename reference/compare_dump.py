@@ -90,6 +90,11 @@ def main() -> None:
     ap.add_argument("--max-rel", type=float, default=1e-4)
     ap.add_argument("--experts-k", type=int, default=8, help="experts per token")
     ap.add_argument("--strict", action="store_true", help="judge tensors after a routing flip too")
+    # note(johnkimec): without it a tensor the engine stopped writing, or one after a routing flip,
+    # is left out and the run can still pass.
+    ap.add_argument(
+        "--all", action="store_true", help="fail unless every reference tensor is judged"
+    )
     args = ap.parse_args()
 
     steps = sorted(int(d.name[4:]) for d in args.a.glob("step[0-9][0-9][0-9]") if d.is_dir())
@@ -106,6 +111,7 @@ def main() -> None:
     n_ok, fails, extra = 0, [], []
     worst_rel = 0.0
     n_gate, worst_gate = 0, 0.0
+    n_ref = sum(1 for _ in args.b.glob("step[0-9][0-9][0-9]/*.npy"))
     for step in steps:
         a_dir, b_dir = args.a / f"step{step:03d}", args.b / f"step{step:03d}"
         if not b_dir.is_dir():
@@ -196,6 +202,8 @@ def main() -> None:
     if fails:
         print(f"first failure: {fails[0]} (look at what feeds it)")
         sys.exit(1)
+    if args.all and n_ok != n_ref:
+        sys.exit(f"--all: only {n_ok} of the {n_ref} reference tensors were judged")
     if n_ok == 0:
         sys.exit("nothing compared: did the engine write any tensors the reference has?")
     other = f", shared_expert_gate within {GATE_LIMIT:g} of sum|w x|" if n_gate else ""

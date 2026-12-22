@@ -22,10 +22,17 @@ namespace qwen4 {
 // "<base>-<layer>", llama.cpp's name for a per-layer tensor.
 std::string layer_name(std::string_view base, int layer);
 
+// "stepNNN", the folder of step n.
+std::string step_name(int n);
+
 // Writes a v1.0 .npy file of fp32 values with the given numpy shape. Leading 1s are dropped, as
 // dump_llama does. Throws std::runtime_error if the file cannot be written.
 void write_npy(const std::filesystem::path &path, const float *data,
                std::span<const std::int64_t> shape);
+
+// Reads a file of write_npy's layout (v1.0, little-endian fp32, C order) into out, which must have
+// as many floats as the file. Throws std::runtime_error if not.
+void read_npy(const std::filesystem::path &path, std::span<float> out);
 
 class Dump {
   public:
