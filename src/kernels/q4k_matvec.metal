@@ -131,9 +131,13 @@ struct ExpertArgs {
 // Routed experts, y[s] = W[ids[s]] x[s] for slot s, one slot per threadgroup row of the grid. w is
 // the whole 3D expert tensor [n_in, n_rows, experts], and the kernel finds expert ids[s] in it, so
 // the host never reads the router's choice. x is fp32, y is n_rows floats per slot.
-// note(johnkimec): R = 1, one SIMD group per row, like q4k_matvec_r1_f32 (CONVENTIONS.md, matvec
-// shape). llama.cpp's Metal backend runs kernel_mul_mv_id_q4_K_f32 here, which also keeps x in
-// fp32 (mul_mv.metal, kernel_mul_mv_q4_K_f32_impl).
+//
+// A SIMD group takes `side` sets of R rows. A 2048-wide row has 32 parts, one per lane, so side is
+// 1. A 512-wide row (ffn_down_exps) has only 8, so 4 sets sit side by side, lanes 0-7 on the first
+// and so on. With one set, 24 of the 32 lanes would have nothing to do.
+// note(johnkimec): llama.cpp's Metal backend runs kernel_mul_mv_id_q4_K_f32 here, which also keeps
+// x in fp32 (mul_mv.metal, kernel_mul_mv_q4_K_f32_impl).
+template <uint R>
 kernel void q4k_matvec_id(device const char* w     [[buffer(0)]],
                           device const float4* x   [[buffer(1)]],
                           device float* y          [[buffer(2)]],
@@ -143,18 +147,24 @@ kernel void q4k_matvec_id(device const char* w     [[buffer(0)]],
                           uint sg     [[simdgroup_index_in_threadgroup]],
                           uint n_sg   [[simdgroups_per_threadgroup]],
                           uint lane   [[thread_index_in_simdgroup]]) {
-    const uint row = group.x * n_sg + sg;
     const uint slot = group.y;
-    if (row >= a.n_rows) {
+    const uint nb = a.n_in / 256;
+    const uint lanes = min(nb * 4, 32u); // lanes per set of rows
+    const uint side = 32 / lanes;
+    const uint first = (group.x * n_sg + sg) * side * R;
+    if (first >= a.n_rows) {
         return;
     }
+    const uint row0 = first + (lane / lanes) * R; // this lane's rows
     device const block_q4_K* we =
         (device const block_q4_K*)(w + ulong(ids[slot]) * a.expert_bytes);
     device const float4* xs4 = x + (slot * a.x_stride) / 4;
-    const uint nb = a.n_in / 256;
 
-    float acc = 0.0f;
-    for (uint p = lane; p < nb * 4; p += 32) {
+    float acc[R];
+    for (uint r = 0; r < R; ++r) {
+        acc[r] = 0.0f;
+    }
+    for (uint p = lane % lanes; p < nb * 4; p += 32) {
         const uint part = p % 4;
         float4 lo[8];
         float4 hi[8];
@@ -167,11 +177,22 @@ kernel void q4k_matvec_id(device const char* w     [[buffer(0)]],
             x_lo += lo[k].x + lo[k].y + lo[k].z + lo[k].w;
             x_hi += hi[k].x + hi[k].y + hi[k].z + hi[k].w;
         }
-        acc += q4k_part(we[ulong(row) * nb + p / 4], part, lo, hi, x_lo, x_hi);
+        for (uint r = 0; r < R; ++r) {
+            const uint row = row0 + r;
+            if (row >= a.n_rows) {
+                break;
+            }
+            acc[r] += q4k_part(we[ulong(row) * nb + p / 4], part, lo, hi, x_lo, x_hi);
+        }
     }
-    const float total = simd_sum(acc);
-    if (lane == 0) {
-        y[slot * a.n_rows + row] = total;
+    for (uint t = 0; t < side; ++t) {
+        for (uint r = 0; r < R; ++r) {
+            const float total = simd_sum(lane / lanes == t ? acc[r] : 0.0f);
+            const uint row = first + t * R + r;
+            if (lane == 0 && row < a.n_rows) {
+                y[slot * a.n_rows + row] = total;
+            }
+        }
     }
 }
 
@@ -182,6 +203,10 @@ template [[host_name("q4k_matvec_r4_f32")]] kernel q4k_matvec_t q4k_matvec<float
 template [[host_name("q4k_matvec_r4_f16")]] kernel q4k_matvec_t q4k_matvec<half, 4>;
 template [[host_name("q4k_matvec_r8_f32")]] kernel q4k_matvec_t q4k_matvec<float, 8>;
 template [[host_name("q4k_matvec_r8_f16")]] kernel q4k_matvec_t q4k_matvec<half, 8>;
+
+// note(johnkimec): R = 4, as kExpertRows in tools/bringup.cpp. measured on the real model with all
+// 24 expert matvecs per layer, 21.7 ms of GPU time per token at R = 1, 20.7 at 4 and 20.8 at 8.
+template [[host_name("q4k_matvec_id")]] kernel decltype(q4k_matvec_id<4>) q4k_matvec_id<4>;
 
 // dst[i] = src[i] rounded to half (round to nearest even).
 kernel void f32_to_f16(device const float* src [[buffer(0)]],

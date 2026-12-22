@@ -132,6 +132,7 @@ constexpr std::uint32_t kNormThreads = 256; // per stream, 8 numbers each
 constexpr std::uint32_t kEltThreads = 256;
 constexpr std::uint32_t kSimdGroups = 4; // per matvec threadgroup
 constexpr std::uint32_t kSimdWidth = 32;
+constexpr std::uint32_t kExpertRows = 4; // rows of an expert per set, R in q4k_matvec_id
 
 // Same layout as EmbedArgs in embed.metal.
 struct EmbedArgs {
@@ -372,8 +373,9 @@ void dispatch_elementwise(Encoder &enc, std::uint32_t n) {
 
 // y = W x with a matvec kernel (q8_0, bf16 or f32), W the tensor w (n_in in, n_rows out). R is the
 // rows per SIMD group the kernel was built for.
-// note(johnkimec): R = 1 but for the LM head, since the other matrices are small (2 to 27 MB) and
-// need every SIMD group they can get (CONVENTIONS.md, matvec shape).
+// note(johnkimec): R = 1 but for the LM head. measured in the engine on the real model, R = 4 and 8
+// save at most 0.06 ms per token on any of the other matrices (2 to 27 MB), and are up to 5 times
+// slower on the wide flat ones (8192 in, 260 out).
 template <std::uint32_t R = 1>
 void encode_matvec(Encoder &enc, MTL::ComputePipelineState *pso, const Weights &weights,
                    const Tensor &w, MTL::Buffer *x, MTL::Buffer *y, std::uint32_t n_in,
@@ -966,6 +968,10 @@ void encode_experts(Encoder &enc, const Pipelines &p, const Weights &weights, co
                     MTL::Buffer *ids, MTL::Buffer *in, MTL::Buffer *out, std::uint32_t x_stride) {
     const ExpertArgs args{static_cast<std::uint32_t>(w.ne[0]), static_cast<std::uint32_t>(w.ne[1]),
                           x_stride, static_cast<std::uint32_t>(w.nbytes / w.ne[2])};
+    // note(johnkimec): a lane takes 64 weights, so a 512-wide row fills only 8 of the 32 lanes and
+    // the kernel puts 4 sets of rows side by side.
+    const std::uint32_t lanes = std::min(args.n_in / 64, kSimdWidth);
+    const std::uint32_t rows_per_group = kSimdGroups * (kSimdWidth / lanes) * kExpertRows;
     enc.setComputePipelineState(p.expert_matvec);
     weights.bind(enc, w, 0);
     enc.setBuffer(in, 0, 1);
@@ -973,7 +979,7 @@ void encode_experts(Encoder &enc, const Pipelines &p, const Weights &weights, co
     enc.setBuffer(ids, 0, 3);
     enc.setBytes(&args, sizeof(args), 4);
     enc.dispatchThreadgroups(
-        MTL::Size((args.n_rows + kSimdGroups - 1) / kSimdGroups, kExpertsUsed, 1),
+        MTL::Size((args.n_rows + rows_per_group - 1) / rows_per_group, kExpertsUsed, 1),
         MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
 }
 
