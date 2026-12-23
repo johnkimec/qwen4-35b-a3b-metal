@@ -201,8 +201,7 @@ inline uint part_size(uint n4) {
 // and v point at the lane's first numbers of its K and V head in the first cell. row4 is a cache
 // row in float4s, and bit t of keep is set when cell t is kept. mine gets the result.
 // note(johnkimec): lane t keeps the score of cell t and works out its weight. with all 32 scores in
-// every lane each weight was worked out 32 times, and the attention of a batch of 512 tokens took
-// 1.25 times as long.
+// every lane each weight was worked out 32 times.
 inline void attn_chunk(device const float4* q, device const half4* k, device const half4* v,
                        uint row4, uint keep, device float4* mine, constant AttnArgs& a, uint lane) {
     constexpr uint kChunk = 32;
@@ -424,8 +423,18 @@ kernel void indexer_store_pool_batch(device const float* x        [[buffer(0)]],
     cache[ulong(cell) * 2 * a.dim + a.dim + i % a.dim] = half(x[i]);
 }
 
-// qsa_attn for a batch. Grid y counts the query heads of all tokens, and qsa_attn_merge finishes
-// them as if they were heads of one token.
+constant uint kTokens = 4;     // tokens per SIMD group, as kAttnTokens in tools/bringup.cpp
+constant uint kTokenHeads = 8; // query heads per token, all that read one K and V head
+
+// qsa_attn for a batch. One SIMD group per 32 cells (grid x) and 32 queries (grid y), the 8 heads
+// that read one K and V head for 4 tokens. Lane t holds query t, and for K and V cell t.
+// qsa_attn_merge finishes the queries as if they were heads of one token.
+// note(johnkimec): follows kernel_flash_attn_ext (fa_common.metal in ggml-metal), which also takes
+// 8x8 matrix products for the scores and for the weighted sum of v. fp32 here, half there.
+// note(johnkimec): K and V are read once for 32 queries. qsa_attn reads them once per query. the
+// sums run in another order than there, so the last bits differ from the one-token path.
+// note(johnkimec): with fewer than 4 tokens left the rest of the 4 are worked out too, from
+// whatever q holds there. part_out has room for them and nothing reads them.
 // note(johnkimec): a token reads the cells up to its own. the indexer keeps every block below 2048
 // tokens (indexer_mask), so its scores are not needed here. past that, this needs the real mask.
 kernel void qsa_attn_batch(device const float4* q  [[buffer(0)]],
@@ -435,29 +444,129 @@ kernel void qsa_attn_batch(device const float4* q  [[buffer(0)]],
                            constant AttnArgs& a    [[buffer(4)]],
                            constant uint& pos      [[buffer(5)]],
                            uint2 group [[threadgroup_position_in_grid]],
-                           uint sg     [[simdgroup_index_in_threadgroup]],
-                           uint n_sg   [[simdgroups_per_threadgroup]],
                            uint lane   [[thread_index_in_simdgroup]]) {
-    constexpr uint kChunk = 32;
-    const uint chunk = group.x * n_sg + sg;
-    const uint c0 = chunk * kChunk;
-    const uint h = group.y % a.n_heads;
-    const uint last = pos + group.y / a.n_heads; // the token's own cell
+    constexpr uint kN = 32; // queries, cells and numbers of a head per turn
+    constexpr uint kN4 = kN / 4;
     const uint n4 = a.head_dim / 4;
-    const uint row4 = a.n_kv_heads * n4;
-    const uint first = c0 * row4 + (h / (a.n_heads / a.n_kv_heads)) * n4 + lane;
-    device float4* mine = part_out + (group.y * (a.n_cells / kChunk) + chunk) * part_size(n4);
-    if (c0 > last) {
+    const uint c0 = group.x * kN;
+    const uint kv_head = group.y % a.n_kv_heads;
+    const uint token = group.y / a.n_kv_heads * kTokens + lane / kTokenHeads;
+    const uint query = token * a.n_heads + kv_head * kTokenHeads + lane % kTokenHeads;
+    const uint last = pos + token; // the token's own cell
+    device float4* mine = part_out + (query * (a.n_cells / kN) + group.x) * part_size(n4);
+    if (simd_all(c0 > last)) {
         // No cell to read. A sum of 0 adds nothing in qsa_attn_merge.
-        for (uint j = 0; j < kParts; ++j) {
-            mine[lane + 32 * j] = float4(0.0f);
+        for (uint i = 0; i < n4; ++i) {
+            mine[i] = float4(0.0f);
         }
-        if (lane == 0) {
-            mine[n4] = float4(-FLT_MAX / 2, 0.0f, 0.0f, 0.0f);
-        }
+        mine[n4] = float4(-FLT_MAX / 2, 0.0f, 0.0f, 0.0f);
         return;
     }
-    const uint n_keep = min(last - c0 + 1, kChunk);
-    const uint keep = n_keep == kChunk ? ~0u : (1u << n_keep) - 1;
-    attn_chunk(q + group.y * n4, k + first, v + first, row4, keep, mine, a, lane);
+    const uint row4 = a.n_kv_heads * n4;
+    q += query * n4;
+    k += (c0 + lane) * row4 + kv_head * n4;
+    v += (c0 + lane) * row4 + kv_head * n4;
+
+    // Row t is lane t's. rows holds the queries, then the weighted sums of v. cells holds k, then
+    // v. scores holds the scores, then the weights, query by cell.
+    threadgroup float rows[kN * kN];
+    threadgroup float cells[kN * kN];
+    threadgroup float scores[kN * kN];
+    threadgroup float4* my_row = (threadgroup float4*)(rows + lane * kN);
+    threadgroup float4* my_cell = (threadgroup float4*)(cells + lane * kN);
+    threadgroup float* my_scores = scores + lane * kN;
+
+    simdgroup_float8x8 acc[4][4]; // query by cell
+    UNROLL for (uint i = 0; i < 4; ++i) {
+        UNROLL for (uint j = 0; j < 4; ++j) {
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+    }
+    for (uint d4 = 0; d4 < n4; d4 += kN4) {
+        half4 qh[kN4]; // f16 as in qsa_attn
+        half4 kh[kN4];
+        UNROLL for (uint i = 0; i < kN4; ++i) {
+            qh[i] = half4(q[d4 + i]);
+            kh[i] = k[d4 + i];
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (uint i = 0; i < kN4; ++i) {
+            my_row[i] = float4(qh[i]);
+            my_cell[i] = float4(kh[i]);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (uint e = 0; e < 4; ++e) {
+            simdgroup_float8x8 qm[4];
+            simdgroup_float8x8 km[4];
+            UNROLL for (uint i = 0; i < 4; ++i) {
+                simdgroup_load(qm[i], rows + i * 8 * kN + e * 8, kN);
+                simdgroup_load(km[i], cells + i * 8 * kN + e * 8, kN, ulong2(0), true);
+            }
+            UNROLL for (uint i = 0; i < 4; ++i) {
+                UNROLL for (uint j = 0; j < 4; ++j) {
+                    simdgroup_multiply_accumulate(acc[i][j], qm[i], km[j], acc[i][j]);
+                }
+            }
+        }
+    }
+    UNROLL for (uint i = 0; i < 4; ++i) {
+        UNROLL for (uint j = 0; j < 4; ++j) {
+            simdgroup_store(acc[i][j], scores + i * 8 * kN + j * 8, kN);
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    // The softmax over the kept cells of this block, each lane for its own query.
+    const uint n_keep = c0 > last ? 0 : min(last - c0 + 1, kN);
+    float w[kN];
+    float top = -FLT_MAX / 2;
+    UNROLL for (uint c = 0; c < kN; ++c) {
+        w[c] = my_scores[c] * a.scale;
+        top = c < n_keep ? max(top, w[c]) : top;
+    }
+    float sum = 0.0f;
+    UNROLL for (uint c = 0; c < kN; ++c) {
+        w[c] = c < n_keep ? exp(w[c] - top) : 0.0f;
+        sum += w[c];
+    }
+    UNROLL for (uint c = 0; c < kN; ++c) {
+        my_scores[c] = w[c];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 weights[4][4]; // query by cell
+    UNROLL for (uint i = 0; i < 4; ++i) {
+        UNROLL for (uint j = 0; j < 4; ++j) {
+            simdgroup_load(weights[i][j], scores + i * 8 * kN + j * 8, kN);
+        }
+    }
+    for (uint d4 = 0; d4 < n4; d4 += kN4) {
+        half4 vh[kN4];
+        UNROLL for (uint i = 0; i < kN4; ++i) {
+            vh[i] = v[d4 + i];
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (uint i = 0; i < kN4; ++i) {
+            my_cell[i] = float4(vh[i]);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (uint e = 0; e < 4; ++e) {
+            simdgroup_float8x8 vm[4];
+            UNROLL for (uint j = 0; j < 4; ++j) {
+                simdgroup_load(vm[j], cells + j * 8 * kN + e * 8, kN);
+            }
+            UNROLL for (uint i = 0; i < 4; ++i) {
+                simdgroup_float8x8 o = make_filled_simdgroup_matrix<float, 8>(0.0f);
+                UNROLL for (uint j = 0; j < 4; ++j) {
+                    simdgroup_multiply_accumulate(o, weights[i][j], vm[j], o);
+                }
+                simdgroup_store(o, rows + i * 8 * kN + e * 8, kN);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (uint i = 0; i < kN4; ++i) {
+            mine[d4 + i] = my_row[i];
+        }
+    }
+    mine[n4] = float4(top, sum, 0.0f, 0.0f);
 }

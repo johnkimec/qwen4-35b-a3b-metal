@@ -171,7 +171,10 @@ constexpr std::uint32_t kWideRows = 2048;  // fewest rows it is used for
 constexpr std::uint32_t kWideTokens = 128; // fewest tokens it is used for
 static_assert(kBatch % kWideStep == 0);
 constexpr std::uint32_t kOneSumCols = 512; // most columns matmul_wide sums in one go
-constexpr std::uint32_t kTileRows = 64;    // rows of an expert per threadgroup, q4k_experts_batch
+constexpr std::uint32_t kAttnTokens = 4;   // tokens per SIMD group in qsa_attn_batch
+static_assert(kBatch % kAttnTokens == 0);
+static_assert(kQHeads / kKvHeads * kAttnTokens == kSimdWidth);
+constexpr std::uint32_t kTileRows = 64; // rows of an expert per threadgroup, q4k_experts_batch
 static_assert(kExpertFf % kTileRows == 0 && kEmbd % kTileRows == 0);
 constexpr std::uint32_t kExpertRows = 4; // rows of an expert per set, R in q4k_matvec_id
 constexpr std::uint32_t kAttnChunk = 32; // cells per SIMD group in qsa_attn
@@ -2108,8 +2111,9 @@ class BatchEncoder {
         enc_.setBytes(&attn_args, sizeof(attn_args), 4);
         enc_.setBytes(&t_.pos, sizeof(t_.pos), 5);
         enc_.dispatchThreadgroups(
-            MTL::Size(n_cells / kAttnChunk / kSimdGroups, NS::UInteger{n_} * kQHeads, 1),
-            MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
+            MTL::Size(n_cells / kAttnChunk,
+                      NS::UInteger{(n_ + kAttnTokens - 1) / kAttnTokens} * kKvHeads, 1),
+            MTL::Size(kSimdWidth, 1, 1));
         enc_.setComputePipelineState(p_.qsa_attn_merge);
         enc_.setBuffer(b_.attn_parts, 0, 0);
         enc_.setBuffer(b_.pregate, 0, 1);
