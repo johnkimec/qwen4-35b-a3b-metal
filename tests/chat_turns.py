@@ -21,10 +21,12 @@ from pathlib import Path
 
 NEAR_TIE = 0.01  # between two logits, which are around 20
 
-# thinking, system message, what the user says
+THINK, DROP_EARLIER = 1, 2  # thinking, and earlier answers lose theirs
+
+# flags, system message, what the user says
 SCRIPTS = [
     (
-        True,
+        THINK,
         "",
         [
             "What is the capital of France? Answer in one word.",
@@ -33,12 +35,21 @@ SCRIPTS = [
         ],
     ),
     (
-        False,
+        0,
         "You are a helpful assistant. Keep every answer under 60 words.",
         [
             "Write a C function that returns the larger of two ints.",
             "이 함수를 한국어로 설명해 주세요. 😀",
             "Now the same in Python, with a type hint.",
+        ],
+    ),
+    (
+        THINK | DROP_EARLIER,
+        "",
+        [
+            "Which is larger, 9.9 or 9.11? One line.",
+            "By how much?",
+            "Say both numbers in Korean.",
         ],
     ),
 ]
@@ -96,11 +107,11 @@ def main() -> None:
         scripts, ours, cases = (Path(tmp) / n for n in ("scripts.bin", "ours.txt", "cases.bin"))
         scripts.write_bytes(
             b"".join(
-                struct.pack("<I", thinking)
+                struct.pack("<I", flags)
                 + pack(system)
                 + struct.pack("<I", len(turns))
                 + b"".join(pack(t) for t in turns)
-                for thinking, system, turns in SCRIPTS
+                for flags, system, turns in SCRIPTS
             )
         )
         run(args.engine, args.model, scripts, ours, cases)

@@ -88,7 +88,8 @@ void run(std::span<char *const> args) {
     Reader cases({std::istreambuf_iterator<char>(f), {}});
     std::ofstream out(args[3]);
     while (!cases.done()) {
-        const bool thinking = cases.number() != 0;
+        const std::uint32_t flags = cases.number();
+        const qwen4::Thinking thinking{.on = (flags & 1U) != 0, .earlier = (flags & 2U) == 0};
         std::vector<Message> messages(cases.number());
         for (Message &m : messages) {
             m.role = role_of(cases.text());

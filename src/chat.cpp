@@ -7,7 +7,7 @@
 namespace qwen4 {
 
 Chat::Chat(Engine &engine, const Tokenizer &tokenizer, const ChatFormat &format, std::string system,
-           bool thinking, Sampler *sampler)
+           Thinking thinking, Sampler *sampler)
     : engine_(engine), tokenizer_(tokenizer), format_(format), thinking_(thinking),
       sampler_(sampler) {
     if (!system.empty()) {
@@ -32,7 +32,7 @@ Reply Chat::say(std::string text, const OnText &on_text, const std::function<boo
     reply.message.role = Message::Role::Assistant;
 
     // What is kept is what was shown, so that the next turn's text is valid UTF-8 too.
-    bool thinking = thinking_;
+    bool thinking = thinking_.on;
     Utf8Stream stream;
     const auto add = [&](const std::string &piece) {
         if (!piece.empty()) {

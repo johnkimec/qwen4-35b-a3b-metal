@@ -19,7 +19,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 Message = tuple[str, str, str]  # role, content, thinking
@@ -30,6 +30,7 @@ class Case:
     group: str
     messages: list[Message]
     thinking: bool = True
+    drop: bool = False  # preserve_thinking false
     # The ids are the same when special tokens in messages count as tokens.
     plain: bool = field(init=False)
 
@@ -37,7 +38,7 @@ class Case:
         self.plain = not any("<" in c + t or c != c.lstrip() for _, c, t in self.messages)
 
     def pack(self) -> bytes:
-        out = struct.pack("<II", self.thinking, len(self.messages))
+        out = struct.pack("<II", self.thinking + 2 * self.drop, len(self.messages))
         for message in self.messages:
             for text in message:
                 b = text.encode()
@@ -103,6 +104,9 @@ def fixed_cases() -> list[Case]:
             Case("ends with an answer", TURNS[:2], on),
             Case("thinking cut off", [user("Hi"), answer("", "Let me think"), user("Go on")], on),
             Case("system message later", [TURNS[0], TURNS[1], PROMPT, TURNS[2]], on),
+            Case("system message last", [*TURNS[:4], PROMPT], on),
+            Case("ends with 2 answers", [*TURNS[:4], TURNS[1]], on),
+            Case("no user", [PROMPT, TURNS[1], TURNS[3]], on),
         ]
         for piece in PIECES:
             around = f"{piece}a{piece}"
@@ -135,6 +139,9 @@ def main() -> None:
     args = ap.parse_args()
 
     cases = fixed_cases() + random_cases(3000)
+    dropped = [replace(c, group=f"{c.group}, thinking dropped", drop=True) for c in cases]
+    # Where no earlier answer has any thinking this would only repeat the same conversation.
+    cases += [c for c in dropped if any(thinking for _, _, thinking in c.messages)]
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "cases.bin"
         path.write_bytes(b"".join(c.pack() for c in cases))
@@ -165,9 +172,9 @@ def main() -> None:
                 print(f"DIFFERS {case}")
                 print("  engine   ", bytes.fromhex(text[5:]), ids[4:])
                 print("  llama.cpp", bytes.fromhex(want_text[5:]), want_ids[4:], default)
-    print(f"{'conversations':32} {'number':>7} {'ids':>8}  same with special tokens parsed")
+    print(f"{'conversations':42} {'number':>7} {'ids':>8}  same with special tokens parsed")
     for name, (n, ids, same) in counts.items():
-        print(f"{name:32} {n:7} {ids:8}  {same}")
+        print(f"{name:42} {n:7} {ids:8}  {same}")
     if bad:
         sys.exit(f"chat-format-check FAILED: {bad} conversations differ")
     print("chat-format-check PASS: every id is llama.cpp's")

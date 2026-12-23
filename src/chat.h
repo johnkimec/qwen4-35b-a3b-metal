@@ -30,7 +30,7 @@ class Chat {
     // Without a system message if system is empty. Without a sampler the answers are the most
     // likely tokens.
     Chat(Engine &engine, const Tokenizer &tokenizer, const ChatFormat &format, std::string system,
-         bool thinking, Sampler *sampler = nullptr);
+         Thinking thinking, Sampler *sampler = nullptr);
 
     // The tokens of the formatted conversation if text is said next. The model can answer if they
     // are fewer than kMaxTokens.
@@ -44,15 +44,15 @@ class Chat {
     Reply say(std::string text, const OnText &on_text, const std::function<bool()> &cancelled);
 
     void clear(); // keeps the system message
-    void set_thinking(bool on) { thinking_ = on; }
-    [[nodiscard]] bool thinking() const { return thinking_; }
+    void set_thinking(bool on) { thinking_.on = on; }
+    [[nodiscard]] bool thinking() const { return thinking_.on; }
     [[nodiscard]] const std::vector<Message> &messages() const { return messages_; }
 
   private:
     Engine &engine_;
     const Tokenizer &tokenizer_;
     const ChatFormat &format_;
-    bool thinking_;
+    Thinking thinking_;
     Sampler *sampler_;
     std::vector<Message> messages_;
 };

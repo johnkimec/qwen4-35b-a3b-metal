@@ -3,9 +3,10 @@
 //
 //   build/release/bin/chat_turns model.gguf scripts.bin out.txt cases.bin
 //
-// scripts.bin (tests/chat_turns.py) holds per conversation the u32 thinking (0 or 1), the system
-// message, the u32 number of turns and what the user says in each. cases.bin gets the conversation
-// before every answer, for reference/dump_llama/dump_chat.cpp. out.txt gets per turn
+// scripts.bin (tests/chat_turns.py) holds per conversation a u32 (1 for thinking, plus 2 if
+// earlier answers lose theirs), the system message, the u32 number of turns and what the user says
+// in each. cases.bin gets the conversation before every answer, for
+// reference/dump_llama/dump_chat.cpp. out.txt gets per turn
 //   ids <ids>       the formatted conversation
 //   answer <ids>    the answer, with the end token replaced by the word end
 //   read <ms>       the time for reading the conversation
@@ -41,7 +42,7 @@ namespace {
 using namespace qwen4;
 
 struct Script {
-    bool thinking = true;
+    Thinking thinking;
     std::string system;
     std::vector<std::string> turns;
 };
@@ -66,7 +67,8 @@ std::vector<Script> read_scripts(const char *path) {
     std::vector<Script> out;
     while (f.peek() != std::ifstream::traits_type::eof()) {
         Script s;
-        s.thinking = read_number(f) != 0;
+        const std::uint32_t flags = read_number(f);
+        s.thinking = {.on = (flags & 1U) != 0, .earlier = (flags & 2U) == 0};
         s.system = read_text(f);
         s.turns.resize(read_number(f));
         for (std::string &turn : s.turns) {
@@ -100,8 +102,8 @@ std::string_view name(Message::Role role) {
 }
 
 // The conversation up to a message of the user.
-void write_case(std::ofstream &f, std::span<const Message> messages, bool thinking) {
-    write_number(f, thinking ? 1 : 0);
+void write_case(std::ofstream &f, std::span<const Message> messages, Thinking thinking) {
+    write_number(f, (thinking.on ? 1U : 0U) + (thinking.earlier ? 0U : 2U));
     write_number(f, messages.size());
     for (const Message &m : messages) {
         write_text(f, name(m.role));

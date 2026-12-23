@@ -77,12 +77,20 @@ ChatFormat::ChatFormat(const gguf::File &f, const Tokenizer &tokenizer)
     }
 }
 
-std::vector<ChatPart> ChatFormat::format(std::span<const Message> messages, bool thinking) {
+std::vector<ChatPart> ChatFormat::format(std::span<const Message> messages, Thinking thinking) {
+    // The answers before this message lose their thinking. The template's ns.last_user.
+    std::size_t last_user = 0;
+    for (std::size_t i = 0; i < messages.size() && !thinking.earlier; ++i) {
+        if (messages[i].role == Message::Role::User) {
+            last_user = i;
+        }
+    }
     Parts out;
     out.format("<|im_start|>system\nReasoning effort is set to ");
-    out.format(thinking ? "high" : "off");
+    out.format(thinking.on ? "high" : "off");
     out.format(".<|im_end|>\n");
-    for (const Message &m : messages) {
+    for (std::size_t i = 0; i < messages.size(); ++i) {
+        const Message &m = messages[i];
         if (m.role != Message::Role::Assistant) {
             out.format("<|im_start|>");
             out.input(m.role == Message::Role::System ? "system" : "user");
@@ -92,20 +100,22 @@ std::vector<ChatPart> ChatFormat::format(std::span<const Message> messages, bool
             continue;
         }
         out.format("<|im_start|>assistant\n<think>");
-        out.input(trim(m.thinking));
+        if (i >= last_user) {
+            out.input(trim(m.thinking));
+        }
         out.format("</think>");
         out.input(trim(m.content));
         out.format("<|im_end|>\n");
     }
     out.format("<|im_start|>assistant\n<think>");
-    if (!thinking) {
+    if (!thinking.on) {
         out.format("</think>");
     }
     return out.take();
 }
 
 std::vector<std::uint32_t> ChatFormat::encode(std::span<const Message> messages,
-                                              bool thinking) const {
+                                              Thinking thinking) const {
     std::vector<std::uint32_t> ids;
     for (const ChatPart &part : format(messages, thinking)) {
         const auto of_part =

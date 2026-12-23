@@ -19,6 +19,12 @@ struct Message {
     std::string thinking; // of an assistant's message, what it wrote before </think>
 };
 
+struct Thinking {
+    bool on = true; // the model thinks before it answers
+    // Answers before the user's last message keep their thinking (preserve_thinking).
+    bool earlier = true;
+};
+
 // One stretch of the formatted conversation.
 struct ChatPart {
     std::string text;
@@ -35,15 +41,16 @@ struct ChatPart {
 // and ends with <|im_start|>assistant\n<think> for the model to go on. Without thinking the effort
 // is off, and the last line is <|im_start|>assistant\n<think></think>.
 //
-// The thinking of all earlier answers stays in the conversation, which is the template's default
-// (preserve_thinking).
+// The thinking of all earlier answers stays in the conversation, which is the template's default.
+// With preserve_thinking false every answer before the user's last message has <think></think>
+// instead.
 class ChatFormat {
   public:
     // Throws std::runtime_error if the GGUF has another template than the one written out here.
     ChatFormat(const gguf::File &f, const Tokenizer &tokenizer);
 
     [[nodiscard]] static std::vector<ChatPart> format(std::span<const Message> messages,
-                                                      bool thinking);
+                                                      Thinking thinking);
 
     // The formatted conversation as tokens.
     // note(johnkimec): each part on its own, and special tokens only in the format's own parts. so
@@ -52,7 +59,7 @@ class ChatFormat {
     // (tools/server/server-common.cpp) with --no-chat-input-special. its default parses special
     // tokens in messages too.
     [[nodiscard]] std::vector<std::uint32_t> encode(std::span<const Message> messages,
-                                                    bool thinking) const;
+                                                    Thinking thinking) const;
 
     // The token that ends the thinking.
     [[nodiscard]] std::uint32_t end_of_thinking() const { return end_of_thinking_; }

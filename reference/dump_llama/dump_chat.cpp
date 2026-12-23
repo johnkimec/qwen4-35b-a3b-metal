@@ -5,8 +5,8 @@
 //
 //   build/dump_llama/dump_chat model.gguf cases.bin out.txt [n]
 //
-// cases.bin (tests/chat_format.py) holds per conversation the u32 thinking (0 or 1), the u32 number
-// of messages, and per message the role, content and thinking, each as a u32 length and its bytes.
+// cases.bin (tests/chat_format.py) holds per conversation a u32 (1 for thinking, plus 2 if earlier
+// answers lose theirs), the u32 number of messages, and per message the role, content and thinking, each as a u32 length and its bytes.
 // out.txt gets per conversation
 //   text <hex>     the formatted conversation
 //   ids <ids>      special tokens inside messages as text, llama-server --no-chat-input-special
@@ -145,7 +145,11 @@ int main(int argc, char ** argv) {
     std::ofstream out(argv[3]);
     while (cases.peek() != EOF) {
         common_chat_templates_inputs inputs;
-        inputs.enable_thinking = read_u32(cases) != 0;
+        const uint32_t flags = read_u32(cases);
+        inputs.enable_thinking = (flags & 1) != 0;
+        if ((flags & 2) != 0) {
+            inputs.chat_template_kwargs["preserve_thinking"] = "false";
+        }
         inputs.add_generation_prompt = true;
         const uint32_t n = read_u32(cases);
         for (uint32_t i = 0; i < n; ++i) {

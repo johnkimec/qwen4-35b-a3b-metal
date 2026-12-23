@@ -1,13 +1,15 @@
 // chat: a conversation with the model in the terminal.
 //
-//   build/release/bin/chat model.gguf [--system "You are ..."] [--no-think]
+//   build/release/bin/chat model.gguf [--system "You are ..."] [--no-think] [--drop-thinking]
 //                          [--temp 0] [--top-k 20] [--top-p 0.95] [--seed 1]
 //
 // The temperature, top-k and top-p are the ones the GGUF recommends if not given, and the seed is a
 // new one each time. At temperature 0 every token is the most likely one. A line is a message, and
 // one that ends with \ goes on in the next line. A paste of several lines is part of one message.
-// Ctrl-C stops an answer, and what is there of it stays in the conversation. /help lists the
-// commands. Input can also come from a pipe, one message per line.
+// With --drop-thinking the model does not see again what it thought before its earlier answers,
+// which makes room in a long conversation. Ctrl-C stops an answer, and what is there of it stays in
+// the conversation. /help lists the commands. Input can also come from a pipe, one message per
+// line.
 
 #include "chat.h"
 #include "chat_format.h"
@@ -47,7 +49,7 @@ namespace {
 using namespace qwen4;
 
 constexpr const char *kUsage =
-    "usage: chat model.gguf [--system \"text\"] [--no-think]\n"
+    "usage: chat model.gguf [--system \"text\"] [--no-think] [--drop-thinking]\n"
     "            [--temp 0 or more] [--top-k tokens, 0 for all] [--top-p 0 to 1]\n"
     "            [--seed number]\n";
 constexpr const char *kHelp =
@@ -61,7 +63,7 @@ constexpr const char *kHelp =
 struct Options {
     std::string model;
     std::string system;
-    bool thinking = true;
+    Thinking thinking;
     std::optional<float> temperature;
     std::optional<std::uint32_t> top_k;
     std::optional<float> top_p;
@@ -82,7 +84,11 @@ std::optional<Options> parse_options(std::span<char *const> args) {
     for (std::size_t i = 1; i < args.size(); ++i) {
         const std::string_view a = args[i];
         if (a == "--no-think") {
-            o.thinking = false;
+            o.thinking.on = false;
+            continue;
+        }
+        if (a == "--drop-thinking") {
+            o.thinking.earlier = false;
             continue;
         }
         if (!a.starts_with('-') && o.model.empty()) {
