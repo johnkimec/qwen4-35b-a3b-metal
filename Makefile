@@ -4,7 +4,7 @@ PYTHON_DIRS := src tests background
 
 .PHONY: check format-check lint typecheck build format lint-fix \
 	format-check-python format-check-cpp lint-python lint-cpp release clean hf-check tiny-check \
-	router-check real-check long-check batch-check
+	router-check real-check long-check batch-check token-check
 
 check: format-check lint typecheck
 
@@ -93,6 +93,14 @@ tiny-check: release refs/tiny-metal-greedy/manifest.json
 
 router-check: release
 	$(UV) python tests/moe_router.py build/release/bin/moe_router
+
+# The tokenizer against llama.cpp's own, every id and every decoded byte. The tiny model has the real
+# one's vocab.
+DUMP_TOKENS := build/dump_llama/dump_tokens
+token-check: release
+	CC=clang CXX=clang++ cmake -S reference/dump_llama -B build/dump_llama -DCMAKE_BUILD_TYPE=Release
+	cmake --build build/dump_llama --target dump_tokens -j
+	$(UV) python tests/tokenizer.py $(TINY) build/release/bin/tokenizer $(DUMP_TOKENS)
 
 REAL := models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
 PROMPTS := prose code korean

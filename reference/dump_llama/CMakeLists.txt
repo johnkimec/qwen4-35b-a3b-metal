@@ -1,4 +1,4 @@
-# Builds dump_llama against the same llama.cpp checkout the baseline used.
+# Builds dump_llama and dump_tokens against the same llama.cpp checkout the baseline used.
 # cmake -S reference/dump_llama -B build/dump_llama -DCMAKE_BUILD_TYPE=Release
 #   (CC=clang CXX=clang++ because the shell sets CXX=g++-15)
 cmake_minimum_required(VERSION 3.21)
@@ -16,6 +16,8 @@ set(LLAMA_BUILD_APP      OFF CACHE BOOL "" FORCE)
 set(LLAMA_OPENSSL        OFF CACHE BOOL "" FORCE)
 add_subdirectory(${LLAMA_CPP_DIR} llama.cpp EXCLUDE_FROM_ALL)
 
-add_executable(dump_llama dump_llama.cpp)
-target_link_libraries(dump_llama PRIVATE llama ggml)
-target_compile_features(dump_llama PRIVATE cxx_std_17)
+foreach(tool dump_llama dump_tokens)
+  add_executable(${tool} ${tool}.cpp)
+  target_link_libraries(${tool} PRIVATE llama ggml)
+  target_compile_features(${tool} PRIVATE cxx_std_17)
+endforeach()

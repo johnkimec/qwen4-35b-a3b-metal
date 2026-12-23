@@ -450,6 +450,22 @@ std::optional<std::vector<bool>> File::get_bools(const std::string &key) const {
     return out;
 }
 
+std::optional<std::vector<std::string>> File::get_strings(const std::string &key) const {
+    const auto it = kv.find(key);
+    const auto *a = it == kv.end() ? nullptr : std::get_if<Array>(&it->second);
+    if (a == nullptr || static_cast<VT>(a->elem_type) != VT::STR) {
+        return std::nullopt;
+    }
+    Reader r(map);
+    r.skip(a->offset);
+    std::vector<std::string> out;
+    out.reserve(a->count);
+    for (std::uint64_t i = 0; i < a->count; ++i) {
+        out.push_back(r.str());
+    }
+    return out;
+}
+
 Model Model::open(const std::string &path) {
     Model m;
     m.shards.push_back(File::open(path));

@@ -74,7 +74,8 @@ struct Array {
 };
 
 // note(johnkimec): arrays keep their type, length and place in the file, not their elements.
-// copying the 248K-token vocab would cost time on every load. File::get_uints reads one when asked.
+// copying the 248K-token vocab would cost time on every load. File::get_uints and the like read one
+// when asked.
 using Value = std::variant<std::uint64_t, std::int64_t, double, bool, std::string, Array>;
 
 std::string to_string(const Value &v);
@@ -124,6 +125,8 @@ struct File {
     [[nodiscard]] std::optional<std::vector<std::uint64_t>> get_uints(const std::string &key) const;
     // The elements of a bool array. nullopt if key is missing or is not a bool array.
     [[nodiscard]] std::optional<std::vector<bool>> get_bools(const std::string &key) const;
+    // The elements of a string array. nullopt if key is missing or is not a string array.
+    [[nodiscard]] std::optional<std::vector<std::string>> get_strings(const std::string &key) const;
 };
 
 // A model in one file or split over several, as llama.cpp's gguf-split writes them. The metadata is
