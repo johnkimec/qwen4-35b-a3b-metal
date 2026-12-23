@@ -3,7 +3,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Same layout as MatvecArgs in tools/bringup.cpp.
+// Same layout as MatvecArgs in src/kernel_args.h.
 struct MatvecArgs {
     uint n_in;   // weights per row, a multiple of 256
     uint n_rows; // rows of W, the numbers per token in Y
@@ -85,7 +85,7 @@ kernel void matmul(device const char* w     [[buffer(0)]],
                    uint sg        [[simdgroup_index_in_threadgroup]],
                    uint lane      [[thread_index_in_simdgroup]]) {
     constexpr uint kN = 32; // rows, tokens and columns per turn
-    constexpr uint kSg = 8; // SIMD groups per threadgroup, as kMatmulGroups in tools/bringup.cpp
+    constexpr uint kSg = 8; // SIMD groups per threadgroup, as kMatmulGroups in src/kernel_args.h
     // The unpacked weights, column by row, and at the end the result, token by row. 4 KB per SIMD
     // group, so 8 of them fill the 32 KB a threadgroup may have.
     threadgroup float shared[kSg * kN * kN];
@@ -157,7 +157,7 @@ kernel void matmul(device const char* w     [[buffer(0)]],
 // one after the other here, and the stretches are added in the same order. so both give the same
 // bits. kStretches 1 sums all columns in one go, which is 1.3 times as fast and rounds differently.
 // which tokens get this kernel depends on the batch length, and with 1 so do the last bits.
-// note(johnkimec): 1 only up to 512 columns (kOneSumCols in tools/bringup.cpp), where it is rel
+// note(johnkimec): 1 only up to 512 columns (kOneSumCols in src/kernel_args.h), where it is rel
 // 3e-7 to 4e-7 off matmul. with 2048 and 4096 columns it is 8e-7 to 1e-6 off, and the indexer keys
 // of the tiny model then fail batch-check (rel 1.1e-4, limit 1e-4).
 template <typename Row, uint kStretches>

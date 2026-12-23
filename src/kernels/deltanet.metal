@@ -2,7 +2,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Same layout as GateArgs in tools/bringup.cpp.
+// Same layout as GateArgs in src/kernel_args.h.
 struct GateArgs {
     uint n_heads; // value heads
 };
@@ -76,7 +76,7 @@ static inline float head_scale(float v, uint dim, float eps, threadgroup float* 
     return 1.0f / sqrt(total / float(dim) + eps);
 }
 
-// Same layout as ConvArgs in tools/bringup.cpp.
+// Same layout as ConvArgs in src/kernel_args.h.
 struct ConvArgs {
     uint n_qk;     // q and k channels, the first ones, which are scaled to unit length
     uint head_dim; // channels per head
@@ -132,7 +132,7 @@ kernel void gdn_conv_norm(device const float* x     [[buffer(0)]],
     unit[c] = times(times(v, scale), a.s);
 }
 
-// Same layout as RecurrentArgs in tools/bringup.cpp.
+// Same layout as RecurrentArgs in src/kernel_args.h.
 struct RecurrentArgs {
     uint n_heads;   // value heads
     uint n_k_heads; // q and k heads
@@ -187,7 +187,7 @@ kernel void gdn_recurrent(device const float* q     [[buffer(0)]],
     }
 }
 
-// Same layout as OutGateArgs in tools/bringup.cpp.
+// Same layout as OutGateArgs in src/kernel_args.h.
 struct OutGateArgs {
     uint head_dim; // numbers per head, the length of w
     float eps;     // of the RMS norm
@@ -243,7 +243,7 @@ kernel void gdn_gates_batch(device const float* ba    [[buffer(0)]],
     gate[i] = sp * ssm_a[h];
 }
 
-// Same layout as ConvBatchArgs in tools/bringup.cpp.
+// Same layout as ConvBatchArgs in src/kernel_args.h.
 struct ConvBatchArgs {
     uint n_tokens;
     uint n_channels; // q, k and v channels
@@ -290,7 +290,7 @@ kernel void gdn_conv_batch(device const float* x      [[buffer(0)]],
     }
 }
 
-// Same layout as RecurrentBatchArgs in tools/bringup.cpp.
+// Same layout as RecurrentBatchArgs in src/kernel_args.h.
 struct RecurrentBatchArgs {
     uint n_tokens;
     uint n_heads;   // value heads
@@ -315,7 +315,7 @@ kernel void gdn_recurrent_batch(device const float4* qk   [[buffer(0)]],
                                 uint n_sg [[simdgroups_per_threadgroup]],
                                 uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint kDim = 128;
-    constexpr uint kRows = 8; // as kGdnRows in tools/bringup.cpp
+    constexpr uint kRows = 8; // as kGdnRows in src/kernel_args.h
     constexpr uint kTokens = 2; // read before the first is used, more need too many registers
     const uint row = (tg * n_sg + sg) * kRows;
     const uint h = row / kDim;
@@ -372,7 +372,7 @@ kernel void gdn_recurrent_batch(device const float4* qk   [[buffer(0)]],
     }
 }
 
-// Same layout as OutGateBatchArgs in tools/bringup.cpp.
+// Same layout as OutGateBatchArgs in src/kernel_args.h.
 struct OutGateBatchArgs {
     uint n;        // numbers per token, all heads
     uint head_dim; // numbers per head, the length of w

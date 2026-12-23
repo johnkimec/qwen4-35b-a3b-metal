@@ -4,7 +4,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Same layout as SplitArgs in tools/bringup.cpp.
+// Same layout as SplitArgs in src/kernel_args.h.
 struct SplitArgs {
     uint n_heads;
     uint head_dim; // numbers per head in each half
@@ -25,7 +25,7 @@ kernel void split_q_gate(device const float* full [[buffer(0)]],
     gate[i] = full[src + a.head_dim];
 }
 
-// Same layout as MulHeadArgs in tools/bringup.cpp.
+// Same layout as MulHeadArgs in src/kernel_args.h.
 struct MulHeadArgs {
     uint n;        // numbers, all heads
     uint head_dim; // numbers per head, the length of w
@@ -42,7 +42,7 @@ kernel void mul_head(device const float* x   [[buffer(0)]],
     }
 }
 
-// Same layout as RopeArgs in tools/bringup.cpp.
+// Same layout as RopeArgs in src/kernel_args.h.
 struct RopeArgs {
     uint n;          // numbers, all heads
     uint head_dim;   // numbers per head
@@ -77,7 +77,7 @@ kernel void rope(device const float* x [[buffer(0)]],
     y[i] = d < n_pairs ? x0 * c - x1 * s : x0 * s + x1 * c;
 }
 
-// Same layout as StoreArgs in tools/bringup.cpp.
+// Same layout as StoreArgs in src/kernel_args.h.
 struct StoreArgs {
     uint n;      // numbers to store
     uint n_zero; // zeros written after them
@@ -97,7 +97,7 @@ kernel void store_f16(device const float* x [[buffer(0)]],
     }
 }
 
-// Same layout as IndexerArgs in tools/bringup.cpp.
+// Same layout as IndexerArgs in src/kernel_args.h.
 struct IndexerArgs {
     uint dim;        // numbers per key. a cache row is the raw key, then the pooled key
     uint n_heads;    // query heads
@@ -224,7 +224,7 @@ kernel void indexer_select(device const half4* cache [[buffer(0)]],
     }
 }
 
-// Same layout as AttnArgs in tools/bringup.cpp.
+// Same layout as AttnArgs in src/kernel_args.h.
 struct AttnArgs {
     uint n_heads;    // query heads
     uint n_kv_heads; // K and V heads, each read by n_heads / n_kv_heads query heads
@@ -401,7 +401,7 @@ kernel void attn_gate(device const float* x    [[buffer(0)]],
 // The steps below are for a batch of tokens, the first at position pos. Every buffer but the
 // caches holds one token after the other.
 
-// Same layout as RopeBatchArgs in tools/bringup.cpp.
+// Same layout as RopeBatchArgs in src/kernel_args.h.
 struct RopeBatchArgs {
     uint n;          // numbers per row, all heads
     uint head_dim;   // numbers per head
@@ -433,7 +433,7 @@ kernel void rope_batch(device const float* x     [[buffer(0)]],
     y[i] = d < n_pairs ? x0 * c - x1 * s : x0 * s + x1 * c;
 }
 
-// Same layout as IndexerBatchArgs in tools/bringup.cpp.
+// Same layout as IndexerBatchArgs in src/kernel_args.h.
 struct IndexerBatchArgs {
     uint dim;   // numbers per key. a cache row is the raw key, then the pooled key
     uint block; // tokens per block
@@ -470,7 +470,7 @@ kernel void indexer_store_pool_batch(device const float* x        [[buffer(0)]],
     cache[ulong(cell) * 2 * a.dim + a.dim + i % a.dim] = half(x[i]);
 }
 
-constant uint kTokens = 4;     // tokens per SIMD group, as kAttnTokens in tools/bringup.cpp
+constant uint kTokens = 4;     // tokens per SIMD group, as kAttnTokens in src/kernel_args.h
 constant uint kTokenHeads = 8; // query heads per token, all that read one K and V head
 
 // qsa_attn for a batch. One SIMD group per 32 cells (grid x) and 32 queries (grid y), the 8 heads

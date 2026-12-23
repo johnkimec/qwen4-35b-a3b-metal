@@ -14,7 +14,7 @@ struct block_iq4_nl {
 constant float kLevels[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
                               1,    13,   25,  38,  53,  69,  89,  113};
 
-// Same layout as PleLookupArgs in tools/bringup.cpp.
+// Same layout as PleLookupArgs in src/kernel_args.h.
 struct PleLookupArgs {
     uint head_dim; // weights per row, a multiple of 32
 };
@@ -36,7 +36,7 @@ kernel void ple_lookup(device const block_iq4_nl* table [[buffer(0)]],
     out[i] = float(b.d) * kLevels[code];
 }
 
-// Same layout as PleGateArgs in tools/bringup.cpp.
+// Same layout as PleGateArgs in src/kernel_args.h.
 struct PleGateArgs {
     uint n_embd;   // numbers per stream
     float scale;   // 1 / sqrt(n_embd)
@@ -87,7 +87,7 @@ kernel void ple_gate(device const float* key   [[buffer(0)]],
     }
 }
 
-// Same layout as PleConvArgs in tools/bringup.cpp.
+// Same layout as PleConvArgs in src/kernel_args.h.
 struct PleConvArgs {
     uint n_channels; // all streams end to end
 };
@@ -187,7 +187,7 @@ kernel void ple_gate_batch(device const float* key   [[buffer(0)]],
     }
 }
 
-// Same layout as PleConvBatchArgs in tools/bringup.cpp.
+// Same layout as PleConvBatchArgs in src/kernel_args.h.
 struct PleConvBatchArgs {
     uint n_tokens;
     uint n_channels; // all streams end to end

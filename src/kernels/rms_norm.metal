@@ -3,7 +3,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Same layout as NormArgs in tools/bringup.cpp.
+// Same layout as NormArgs in src/kernel_args.h.
 struct NormArgs {
     uint n;    // numbers per group
     float eps;
@@ -45,7 +45,7 @@ kernel void rms_norm(device const float* x  [[buffer(0)]],
     }
 }
 
-// Same layout as NormMulArgs in tools/bringup.cpp.
+// Same layout as NormMulArgs in src/kernel_args.h.
 struct NormMulArgs {
     uint n;    // numbers per group
     float eps;

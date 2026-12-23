@@ -9,7 +9,7 @@ struct block_q8_0 {
     char qs[32];  // weight = d x qs[i]
 };
 
-// Same layout as EmbedArgs in tools/bringup.cpp.
+// Same layout as EmbedArgs in src/kernel_args.h.
 struct EmbedArgs {
     uint n_embd;    // weights per row, a multiple of 32
     uint n_streams; // residual streams

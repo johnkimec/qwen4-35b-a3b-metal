@@ -4,13 +4,13 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Same layout as HcArgs in tools/bringup.cpp.
+// Same layout as HcArgs in src/kernel_args.h.
 struct HcArgs {
     uint n_embd;    // numbers per stream
     uint n_streams;
 };
 
-// Same layout as HcMixArgs in tools/bringup.cpp.
+// Same layout as HcMixArgs in src/kernel_args.h.
 struct HcMixArgs {
     uint n_embd;    // numbers per stream
     uint n_streams; // 4

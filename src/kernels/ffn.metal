@@ -2,7 +2,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Same layout as EltArgs in tools/bringup.cpp.
+// Same layout as EltArgs in src/kernel_args.h.
 struct EltArgs {
     uint n;  // numbers
     float s; // unused here
@@ -25,7 +25,7 @@ kernel void shexp_gate(device const float* x [[buffer(0)]],
     }
 }
 
-// Same layout as RouterArgs in tools/bringup.cpp and tests/moe_router.cpp.
+// Same layout as RouterArgs in src/kernel_args.h and tests/moe_router.cpp.
 struct RouterArgs {
     uint n_expert;  // router logits, a multiple of 4, at most 256
     uint n_used;    // experts chosen per token
@@ -134,7 +134,7 @@ kernel void moe_router_batch(device const float4* logits [[buffer(0)]],
           weights + t * (2 * a.n_used + 2), a, lane);
 }
 
-// Same layout as CombineArgs in tools/bringup.cpp.
+// Same layout as CombineArgs in src/kernel_args.h.
 struct CombineArgs {
     uint n_embd; // numbers per expert output
     uint n_used; // experts chosen per token
@@ -194,7 +194,7 @@ kernel void moe_combine_batch(device const float* down [[buffer(0)]],
     ffn_out[i] = sum + shexp[i];
 }
 
-// Same layout as TileArgs in tools/bringup.cpp.
+// Same layout as TileArgs in src/kernel_args.h.
 struct TileArgs {
     uint n_experts; // at most 256
     uint max_tile;  // most choices per tile

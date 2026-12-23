@@ -2,7 +2,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Same layout as MatvecArgs in tools/bringup.cpp.
+// Same layout as MatvecArgs in src/kernel_args.h.
 struct MatvecArgs {
     uint n_in;   // weights per row, a multiple of 8
     uint n_rows; // rows of W, the length of y

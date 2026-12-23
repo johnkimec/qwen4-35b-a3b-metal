@@ -1,9 +1,9 @@
 // The next token and its PLE rows, picked on the GPU, so that the next step can wait in the queue
-// while this one runs. The same choice as top_two and ple_rows in tools/bringup.cpp.
+// while this one runs. The same choice as top_two in src/engine.cpp and ple_rows in src/layers.cpp.
 #include <metal_stdlib>
 using namespace metal;
 
-// Same layout as Top2 in tools/bringup.cpp.
+// Same layout as Top2 in src/kernel_args.h.
 struct Top2 {
     uint id;
     uint second_id;
@@ -11,14 +11,14 @@ struct Top2 {
     float second_logit;
 };
 
-// Same layout as PickArgs in tools/bringup.cpp.
+// Same layout as PickArgs in src/kernel_args.h.
 struct PickArgs {
     uint n_logits;
     uint n_blocks; // blocks of 1024 logits, the last one may be shorter
     uint step;     // the step that gave the logits, its token's position
 };
 
-// Same layout as PleHash in tools/bringup.cpp.
+// Same layout as PleHash in src/kernel_args.h.
 struct PleHash {
     ulong eos;
     ulong multiplier[3];

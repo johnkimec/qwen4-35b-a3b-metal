@@ -2,7 +2,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Same layout as EltArgs in tools/bringup.cpp.
+// Same layout as EltArgs in src/kernel_args.h.
 struct EltArgs {
     uint n;  // numbers
     float s; // the factor, for scale only

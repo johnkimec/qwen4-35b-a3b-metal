@@ -138,7 +138,7 @@ kernel void q4k_matvec(device const block_q4_K* w [[buffer(0)]],
     }
 }
 
-// Same layout as ExpertArgs in tools/bringup.cpp.
+// Same layout as ExpertArgs in src/kernel_args.h.
 struct ExpertArgs {
     uint n_in;         // weights per row, a multiple of 256
     uint n_rows;       // rows of one expert
@@ -223,7 +223,7 @@ template [[host_name("q4k_matvec_r4_f16")]] kernel q4k_matvec_t q4k_matvec<half,
 template [[host_name("q4k_matvec_r8_f32")]] kernel q4k_matvec_t q4k_matvec<float, 8>;
 template [[host_name("q4k_matvec_r8_f16")]] kernel q4k_matvec_t q4k_matvec<half, 8>;
 
-// note(johnkimec): R = 2, as kExpertRows in tools/bringup.cpp. the experts of one token take 2.95
+// note(johnkimec): R = 2, as kExpertRows in src/kernel_args.h. the experts of one token take 2.95
 // ms at R = 2 and 3.30 at 4 (Dec 22). more rows per read of x do not help, since they are bound by
 // the arithmetic. with all weights in the GPU's cache they are only 7 to 9% faster.
 template [[host_name("q4k_matvec_id")]] kernel decltype(q4k_matvec_id<2>) q4k_matvec_id<2>;
@@ -235,7 +235,7 @@ kernel void f32_to_f16(device const float* src [[buffer(0)]],
     dst[i] = half(src[i]);
 }
 
-// Same layout as ExpertBatchArgs in tools/bringup.cpp.
+// Same layout as ExpertBatchArgs in src/kernel_args.h.
 struct ExpertBatchArgs {
     uint n_in;         // weights per row, a multiple of 256
     uint n_rows;       // rows of one expert
@@ -243,7 +243,7 @@ struct ExpertBatchArgs {
     uint expert_bytes; // bytes of one expert's matrix in the 3D tensor
 };
 
-constant uint kMaxTile = 32; // as kMaxTile in tools/bringup.cpp
+constant uint kMaxTile = 32; // as kMaxTile in src/kernel_args.h
 
 // Weights 32j + 16h to 32j + 16h + 15 of block b, as fp32.
 static inline void q4k_unpack(device const block_q4_K& b, uint j, uint h, thread float4* v) {
