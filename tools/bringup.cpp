@@ -125,8 +125,8 @@ constexpr std::uint32_t active_blocks(std::uint32_t n_tokens) {
     return round_up((n_tokens / kIdxBlock) + 1, kBlockStep);
 }
 constexpr std::uint32_t kIdxRows = active_blocks(kMaxTokens); // 512
-// note(johnkimec): indexer_mask keeps every block. it needs a top-k once more than kIdxTopK tokens
-// of blocks can be full.
+// note(johnkimec): indexer_select keeps every block. it needs a top-k once more than kIdxTopK
+// tokens of blocks can be full.
 static_assert(kIdxRows * kIdxBlock <= kIdxTopK);
 
 constexpr int kPleLayer = 1;              // the only entry of qwen4exp.ple.layers
@@ -330,7 +330,11 @@ struct IndexerArgs {
     std::uint32_t cell;
     std::uint32_t pool_first;
     std::uint32_t pool_step;
+    std::uint32_t n_cells;
     float scale;
+    float eps;
+    std::uint32_t n_rot;
+    float freq_base;
 };
 
 // Same layout as AttnArgs in qsa.metal.
@@ -579,10 +583,8 @@ struct Pipelines {
     MTL::ComputePipelineState *mul_head;
     MTL::ComputePipelineState *rope;
     MTL::ComputePipelineState *store_f16;
-    MTL::ComputePipelineState *indexer_pool;
-    MTL::ComputePipelineState *indexer_gather;
-    MTL::ComputePipelineState *indexer_score;
-    MTL::ComputePipelineState *indexer_mask;
+    MTL::ComputePipelineState *indexer_new_key;
+    MTL::ComputePipelineState *indexer_select;
     MTL::ComputePipelineState *qsa_attn;
     MTL::ComputePipelineState *qsa_attn_merge;
     MTL::ComputePipelineState *attn_gate;
@@ -898,7 +900,7 @@ struct F16Inputs {
     MTL::Buffer *v;        // Vcur, rounded into the V cache
     MTL::Buffer *idx_raw;  // indexer_k_raw, rounded into the indexer cache
     MTL::Buffer *idx_pool; // indexer_pool_k_new, the same
-    MTL::Buffer *idx_q;    // indexer_q, rounded in indexer_score
+    MTL::Buffer *idx_q;    // indexer_q, rounded in indexer_select
 };
 
 // What a QSA block writes, its two caches included.
@@ -1343,7 +1345,11 @@ void encode_indexer(Encoder &enc, const Pipelines &p, const Weights &weights, co
         .cell = pos,
         .pool_first = first,
         .pool_step = full ? 1U : 0U,
+        .n_cells = active_cells(pos + 1),
         .scale = 1.0F / std::sqrt(static_cast<float>(kIdxDim)),
+        .eps = eps,
+        .n_rot = kRopeDims,
+        .freq_base = freq_base,
     };
 
     enc.group("attention");
@@ -1353,22 +1359,16 @@ void encode_indexer(Encoder &enc, const Pipelines &p, const Weights &weights, co
 
     // indexer_pool_k_new-N: the mean of the block's raw keys, normed (norm-N.3) and turned to the
     // position of its first token. Stored with its last token.
-    enc.setComputePipelineState(p.indexer_pool);
+    enc.setComputePipelineState(p.indexer_new_key);
     enc.setBuffer(b.idx_cache, 0, 0);
-    enc.setBuffer(b.idx_mean, 0, 1);
-    enc.setBytes(&args, sizeof(args), 2);
-    dispatch_elementwise(enc, kIdxDim);
-    encode_head_norm(enc, p, weights, *w.idx_k_norm, b.idx_mean, b.idx_norm, b.idx_normed, 1,
-                     kIdxDim, eps);
-    encode_rope(enc, p, b.idx_normed, b.idx_new, 1, kIdxDim, freq_base, first);
+    weights.bind(enc, *w.idx_k_norm, 1);
+    enc.setBuffer(b.idx_mean, 0, 2);
+    enc.setBuffer(b.idx_norm, 0, 3);
+    enc.setBuffer(b.idx_normed, 0, 4);
+    enc.setBuffer(b.idx_new, 0, 5);
+    enc.setBytes(&args, sizeof(args), 6);
+    enc.dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(kIdxDim, 1, 1));
     encode_store(enc, p, b.f16.idx_pool, b.idx_cache, ((2 * slot) + 1) * kIdxDim, kIdxDim);
-
-    // indexer_k-N: the pooled keys, one row per block.
-    enc.setComputePipelineState(p.indexer_gather);
-    enc.setBuffer(b.idx_cache, 0, 0);
-    enc.setBuffer(b.idx_k, 0, 1);
-    enc.setBytes(&args, sizeof(args), 2);
-    dispatch_elementwise(enc, n_rows * kIdxDim);
 
     // indexer_q-N, 4 heads of 128, with norm-N.4 on the way.
     encode_matvec(enc, p.bf16_matvec, weights, *w.idx_q, x, b.idx_q_raw, kEmbd, kIdxQuery);
@@ -1376,18 +1376,16 @@ void encode_indexer(Encoder &enc, const Pipelines &p, const Weights &weights, co
                      kIdxHeads, kIdxDim, eps);
     encode_rope(enc, p, b.idx_q_normed, b.idx_q, kIdxHeads, kIdxDim, freq_base, pos);
 
-    // indexer_score-N, then indexer_sel-N, which kq_mask_qsa-N repeats.
-    enc.setComputePipelineState(p.indexer_score);
-    enc.setBuffer(b.f16.idx_q, 0, 0);
-    enc.setBuffer(b.idx_k, 0, 1);
-    enc.setBuffer(b.score, 0, 2);
-    enc.setBytes(&args, sizeof(args), 3);
+    // indexer_k-N, the pooled keys, one row per block. Then indexer_score-N and indexer_sel-N,
+    // which kq_mask_qsa-N repeats.
+    enc.setComputePipelineState(p.indexer_select);
+    enc.setBuffer(b.idx_cache, 0, 0);
+    enc.setBuffer(b.f16.idx_q, 0, 1);
+    enc.setBuffer(b.idx_k, 0, 2);
+    enc.setBuffer(b.score, 0, 3);
+    enc.setBuffer(b.mask, 0, 4);
+    enc.setBytes(&args, sizeof(args), 5);
     enc.dispatchThreadgroups(MTL::Size(n_rows, 1, 1), MTL::Size(kSimdWidth, 1, 1));
-    enc.setComputePipelineState(p.indexer_mask);
-    enc.setBuffer(b.score, 0, 0);
-    enc.setBuffer(b.mask, 0, 1);
-    enc.setBytes(&args, sizeof(args), 2);
-    dispatch_elementwise(enc, active_cells(pos + 1));
 }
 
 // The QSA block (build_layer_attn), from layer.attn_mix.mixed to layer.block_out.
@@ -2814,10 +2812,8 @@ int run_bringup(int argc, char **argv) {
         .mul_head = load("qsa.metal", "mul_head"),
         .rope = load("qsa.metal", "rope"),
         .store_f16 = load("qsa.metal", "store_f16"),
-        .indexer_pool = load("qsa.metal", "indexer_pool"),
-        .indexer_gather = load("qsa.metal", "indexer_gather"),
-        .indexer_score = load("qsa.metal", "indexer_score"),
-        .indexer_mask = load("qsa.metal", "indexer_mask"),
+        .indexer_new_key = load("qsa.metal", "indexer_new_key"),
+        .indexer_select = load("qsa.metal", "indexer_select"),
         .qsa_attn = load("qsa.metal", "qsa_attn"),
         .qsa_attn_merge = load("qsa.metal", "qsa_attn_merge"),
         .attn_gate = load("qsa.metal", "attn_gate"),

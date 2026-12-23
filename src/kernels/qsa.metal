@@ -104,77 +104,124 @@ struct IndexerArgs {
     uint block;      // tokens per block
     uint n_blocks;   // full blocks so far
     uint cell;       // the current token's cache row
-    uint pool_first; // first row of the block to pool
+    uint pool_first; // first row of the block to pool, also the position its key is turned to
     uint pool_step;  // 1, or 0 to pool the same row block times
+    uint n_cells;    // cells of the mask, a multiple of 256
     float scale;     // 1 / sqrt(dim)
+    float eps;       // of the RMS norm
+    uint n_rot;      // as in RopeArgs
+    float freq_base;
 };
 
-// The mean of one block's raw keys, before its norm.
-kernel void indexer_pool(device const half* cache [[buffer(0)]],
-                         device float* y          [[buffer(1)]],
-                         constant IndexerArgs& a  [[buffer(2)]],
-                         uint i [[thread_position_in_grid]]) {
-    if (i >= a.dim) {
-        return;
-    }
+// note(johnkimec): keeps the compiler from merging this product with the one after it, which would
+// round differently from llama.cpp's separate steps.
+#pragma METAL fp math_mode(safe)
+static inline float times(float x, float s) {
+    return x * s;
+}
+#pragma METAL fp math_mode(fast)
+
+// The pooled key of one block, indexer_pool_k_new, in one step. The mean of its raw keys, the RMS
+// norm (norm-N.3), the weight w, then rope. The arithmetic of rms_norm, mul_head and rope. One
+// threadgroup of dim threads, one per number.
+// note(johnkimec): one step instead of four, since each step waits for the one before, and every
+// step of the indexer holds back the attention.
+kernel void indexer_new_key(device const half* cache [[buffer(0)]],
+                            device const float* w    [[buffer(1)]],
+                            device float* mean       [[buffer(2)]],
+                            device float* norm       [[buffer(3)]],
+                            device float* normed     [[buffer(4)]],
+                            device float* y          [[buffer(5)]],
+                            constant IndexerArgs& a  [[buffer(6)]],
+                            uint i    [[thread_index_in_threadgroup]],
+                            uint sg   [[simdgroup_index_in_threadgroup]],
+                            uint n_sg [[simdgroups_per_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partial[32];
+    threadgroup float key[128];
     float sum = 0.0f;
     for (uint b = 0; b < a.block; ++b) {
         sum += float(cache[ulong(a.pool_first + b * a.pool_step) * 2 * a.dim + i]);
     }
-    y[i] = sum * (1.0f / float(a.block));
+    const float m = sum * (1.0f / float(a.block));
+    mean[i] = m;
+
+    const float squares = simd_sum(m * m);
+    if (lane == 0) {
+        partial[sg] = squares;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (uint s = 0; s < n_sg; ++s) {
+        total += partial[s];
+    }
+    const float n = times(m, 1.0f / sqrt(total / float(a.dim) + a.eps));
+    norm[i] = n;
+    const float v = n * w[i];
+    normed[i] = v;
+    key[i] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (i >= a.n_rot) {
+        y[i] = v;
+        return;
+    }
+    const uint n_pairs = a.n_rot / 2;
+    const uint pair = i % n_pairs;
+    const float inv_ndims = -1.0f / float(a.n_rot);
+    const float theta = float(a.pool_first) * pow(a.freq_base, inv_ndims * float(2 * pair));
+    const float c = cos(theta);
+    const float s = sin(theta);
+    const float x0 = key[pair];
+    const float x1 = key[pair + n_pairs];
+    y[i] = i < n_pairs ? x0 * c - x1 * s : x0 * s + x1 * c;
 }
 
-// indexer_k: one pooled key per row. A block's pooled key is stored with its last token.
+// Which cells the attention reads. For each block, its pooled key (indexer_k), its score and the
+// mask of its cells. One SIMD group per block, 4 numbers of the key per lane.
+//
+// indexer_k: a block's pooled key is stored with its last token.
 // note(johnkimec): rows past the last full block read the current token's slot, as
 // set_input_kpool (llama-memory-hybrid-idx.cpp) points them there. their score is -inf.
-kernel void indexer_gather(device const half* cache [[buffer(0)]],
-                           device float* y          [[buffer(1)]],
-                           constant IndexerArgs& a  [[buffer(2)]],
-                           uint i [[thread_position_in_grid]]) {
-    const uint row = i / a.dim;
-    const uint cell = row < a.n_blocks ? row * a.block + a.block - 1 : a.cell;
-    y[i] = float(cache[ulong(cell) * 2 * a.dim + a.dim + i % a.dim]);
-}
-
-// indexer_score: per block, the sum over the query heads of max(0, q . k) * scale. -inf for the
-// rows past the last full block. One threadgroup of one SIMD group per row, 4 numbers per lane.
+//
+// indexer_score: the sum over the query heads of max(0, q . k) * scale.
 // note(johnkimec): q is rounded to f16 first, as in kernel_lightning_indexer (fa_aux.metal). the
 // pooled keys already are f16 values.
-kernel void indexer_score(device const float4* q  [[buffer(0)]],
-                          device const float4* k  [[buffer(1)]],
-                          device float* score     [[buffer(2)]],
-                          constant IndexerArgs& a [[buffer(3)]],
-                          uint row  [[threadgroup_position_in_grid]],
-                          uint lane [[thread_index_in_simdgroup]]) {
-    const uint n4 = a.dim / 4;
-    float sum = 0.0f;
-    for (uint h = 0; h < a.n_heads; ++h) {
-        float d = 0.0f;
-        for (uint i = lane; i < n4; i += 32) {
-            const half4 qh = half4(q[h * n4 + i]);
-            d += dot(float4(qh), k[row * n4 + i]);
-        }
-        sum += max(simd_sum(d), 0.0f) * a.scale;
-    }
-    if (lane == 0) {
-        score[row] = row < a.n_blocks ? sum : -INFINITY;
-    }
-}
-
+//
 // indexer_sel: 0 for the cells the attention reads, -inf for the others. Kept are the cells of
 // every scored block and the tokens after the last full block.
 // note(johnkimec): llama.cpp keeps the 512 best blocks. 2047 tokens have at most 511, so all of
 // them make the cut and none is ranked. past 512 blocks (2052 tokens) this needs a real top-k.
 // note(johnkimec): tests score >= 0, not score > -inf. a scored block is a sum of values >= 0, and
 // fast math may assume there is no inf.
-kernel void indexer_mask(device const float* score [[buffer(0)]],
-                         device float* mask        [[buffer(1)]],
-                         constant IndexerArgs& a   [[buffer(2)]],
-                         uint c [[thread_position_in_grid]]) {
-    const uint b = c / a.block;
-    const bool tail = b == a.n_blocks && c <= a.cell;
-    const bool keep = tail || (b < a.n_blocks && score[b] >= 0.0f);
-    mask[c] = keep ? 0.0f : -INFINITY;
+kernel void indexer_select(device const half4* cache [[buffer(0)]],
+                           device const float4* q    [[buffer(1)]],
+                           device float4* k          [[buffer(2)]],
+                           device float* score       [[buffer(3)]],
+                           device float* mask        [[buffer(4)]],
+                           constant IndexerArgs& a   [[buffer(5)]],
+                           uint row  [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    const uint n4 = a.dim / 4; // 32, one per lane
+    const uint cell = row < a.n_blocks ? row * a.block + a.block - 1 : a.cell;
+    const float4 key = float4(cache[ulong(cell) * 2 * n4 + n4 + lane]);
+    k[row * n4 + lane] = key;
+
+    float sum = 0.0f;
+    for (uint h = 0; h < a.n_heads; ++h) {
+        const half4 qh = half4(q[h * n4 + lane]);
+        const float d = dot(float4(qh), key);
+        sum += max(simd_sum(d), 0.0f) * a.scale;
+    }
+    if (lane == 0) {
+        score[row] = row < a.n_blocks ? sum : -INFINITY;
+    }
+
+    const uint c = row * a.block + lane;
+    if (lane < a.block && c < a.n_cells) {
+        const bool tail = row == a.n_blocks && c <= a.cell;
+        const bool keep = tail || (row < a.n_blocks && sum >= 0.0f);
+        mask[c] = keep ? 0.0f : -INFINITY;
+    }
 }
 
 // Same layout as AttnArgs in tools/bringup.cpp.
