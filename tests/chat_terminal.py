@@ -22,7 +22,7 @@ import tempfile
 import time
 from pathlib import Path
 
-LIMIT = 2047
+LIMIT = 2047  # tokens, small so that an answer reaches it soon
 CTRL_C, CTRL_D = b"\x03", b"\x04"
 PASTE_START, PASTE_END = b"\x1b[200~", b"\x1b[201~"  # bracketed paste
 
@@ -112,9 +112,9 @@ def llama_count(program: str, model: str, message: str) -> int:
 
 def piped(chat: str, model: str, message: str, *options: str) -> str:
     """What the program prints for one message from a pipe, after its first line."""
-    done = subprocess.run(
-        [chat, model, *options], input=message.encode(), capture_output=True, check=True
-    )
+    # note(johnkimec): the tiny model never ends an answer by itself.
+    command = [chat, model, "--length", str(LIMIT), *options]
+    done = subprocess.run(command, input=message.encode(), capture_output=True, check=True)
     # Throws if a character was cut. The last line has the speed.
     return "\n".join(done.stdout.decode().splitlines()[1:-1])
 
@@ -126,11 +126,11 @@ def main() -> None:
     ap.add_argument("llama", help="build/dump_llama/dump_chat")
     args = ap.parse_args()
 
-    t = Terminal(args.chat, args.model, "--temp", "0")
+    t = Terminal(args.chat, args.model, "--temp", "0", "--length", str(LIMIT))
     t.say("Hello")
     t.read_for(1)  # random words
     t.send(CTRL_C)
-    end = t.read_until(r"\[(\d+) of 2047 tokens used.*\]")
+    end = t.read_until(rf"\[(\d+) of {LIMIT} tokens used.*\]")
     check("Stopped" in end, "Ctrl-C stops an answer")
     first = int(re.findall(r"\[(\d+) of", end)[-1])
 
@@ -147,7 +147,7 @@ def main() -> None:
     t.say("More")
     t.read_for(0.5)
     t.send(CTRL_C)
-    end = t.read_until(r"\[(\d+) of 2047 tokens used.*\]")
+    end = t.read_until(rf"\[(\d+) of {LIMIT} tokens used.*\]")
     check("half a line" not in end.split("\r\n", 1)[1], "Ctrl-C at the prompt empties the line")
     check(int(re.findall(r"\[(\d+) of", end)[-1]) > first, "the conversation goes on")
 
@@ -177,14 +177,14 @@ def main() -> None:
     t.read_for(0.5)
     t.send(PASTE_START + b"c\nd\n" + PASTE_END)  # while it answers
     t.send(CTRL_C)
-    end = t.read_until(r"\[(\d+) of 2047 tokens used.*\]")
+    end = t.read_until(rf"\[(\d+) of {LIMIT} tokens used.*\]")
     check("Stopped" in end, "Ctrl-C drops half a paste")
 
     t.say("/new")
     t.read_until(r"\[New conversation\]")
     t.say("one two \\")
     t.send("three")
-    end = t.read_until(r"\[(\d+) of 2047 tokens used.*\]", 60)
+    end = t.read_until(rf"\[(\d+) of {LIMIT} tokens used.*\]", 60)
     check(f"[{LIMIT} of" in end and "The conversation is full" in end, "an answer to the limit")
     t.say("Still there?")
     t.read_until(r"\[Not sent.*?\]")
@@ -195,7 +195,7 @@ def main() -> None:
     t.say("Hello")
     t.read_for(0.5)
     t.send(CTRL_C)
-    end = t.read_until(r"\[(\d+) of 2047 tokens used.*\]")
+    end = t.read_until(rf"\[(\d+) of {LIMIT} tokens used.*\]")
     check("Stopped" in end, "after /new there is room again")
     t.say("/quit")
     check(t.exit_code() == 0, "/quit ends the program")

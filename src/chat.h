@@ -33,7 +33,7 @@ class Chat {
          Thinking thinking, Sampler *sampler = nullptr);
 
     // The tokens of the formatted conversation if text is said next. The model can answer if they
-    // are fewer than kMaxTokens.
+    // are fewer than the engine's max_tokens.
     [[nodiscard]] std::vector<std::uint32_t> prompt(std::string_view text) const;
 
     // Says text and generates the answer. Both stay in the conversation, unless it was cancelled
@@ -44,6 +44,8 @@ class Chat {
     Reply say(std::string text, const OnText &on_text, const std::function<bool()> &cancelled);
 
     void clear(); // keeps the system message
+    // The longest a conversation can get.
+    [[nodiscard]] std::uint32_t max_tokens() const { return engine_.max_tokens(); }
     void set_thinking(bool on) { thinking_.on = on; }
     [[nodiscard]] bool thinking() const { return thinking_.on; }
     [[nodiscard]] const std::vector<Message> &messages() const { return messages_; }

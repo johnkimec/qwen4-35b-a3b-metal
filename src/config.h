@@ -38,23 +38,27 @@ constexpr std::uint32_t kExpertsUsed = 8;  // qwen4exp.expert_used_count
 constexpr float kMinWeightSum = 6.103515625e-5F;
 
 // The QSA layers (attention with a sparse indexer), one after every 3 DeltaNet layers.
-constexpr std::uint32_t kQHeads = 16;                    // qwen4exp.attention.head_count
-constexpr std::uint32_t kKvHeads = 2;                    // qwen4exp.attention.head_count_kv
-constexpr std::uint32_t kAttnDim = 256;                  // qwen4exp.attention.key_length
-constexpr std::uint32_t kAttnOut = kQHeads * kAttnDim;   // 4096 floats
-constexpr std::uint32_t kQFull = 2 * kAttnOut;           // query and gate, 8192 floats
-constexpr std::uint32_t kKv = kKvHeads * kAttnDim;       // K or V of one token, 512 floats
-constexpr std::uint32_t kRopeDims = 64;                  // qwen4exp.rope.dimension_count
-constexpr std::uint32_t kIdxHeads = 4;                   // attention.indexer.head_count
-constexpr std::uint32_t kIdxDim = 128;                   // attention.indexer.key_length
-constexpr std::uint32_t kIdxTopK = 2048;                 // attention.indexer.top_k, tokens
-constexpr std::uint32_t kIdxBlock = 4;                   // attention.compress_ratios
-constexpr std::uint32_t kIdxQuery = kIdxHeads * kIdxDim; // 512 floats
-// Rows of the caches, one per token.
-constexpr std::uint32_t kCells = 2048;
-constexpr std::size_t kMaxTokens = kCells - 1;
-// A step only looks at the rows in use, in steps of 256 cells and 64 blocks. These are the lengths
-// of llama.cpp's mask and block list, and of the dumps.
+constexpr std::uint32_t kQHeads = 16;                      // qwen4exp.attention.head_count
+constexpr std::uint32_t kKvHeads = 2;                      // qwen4exp.attention.head_count_kv
+constexpr std::uint32_t kAttnDim = 256;                    // qwen4exp.attention.key_length
+constexpr std::uint32_t kAttnOut = kQHeads * kAttnDim;     // 4096 floats
+constexpr std::uint32_t kQFull = 2 * kAttnOut;             // query and gate, 8192 floats
+constexpr std::uint32_t kKv = kKvHeads * kAttnDim;         // K or V of one token, 512 floats
+constexpr std::uint32_t kRopeDims = 64;                    // qwen4exp.rope.dimension_count
+constexpr std::uint32_t kIdxHeads = 4;                     // attention.indexer.head_count
+constexpr std::uint32_t kIdxDim = 128;                     // attention.indexer.key_length
+constexpr std::uint32_t kIdxTopK = 2048;                   // attention.indexer.top_k, tokens
+constexpr std::uint32_t kIdxBlock = 4;                     // attention.compress_ratios
+constexpr std::uint32_t kIdxQuery = kIdxHeads * kIdxDim;   // 512 floats
+constexpr std::uint32_t kTopBlocks = kIdxTopK / kIdxBlock; // blocks a token reads, 512
+// Up to this many tokens every block is among the kTopBlocks best, so none is ranked. After it the
+// indexer picks them, and the steps from there on use kernels of their own.
+constexpr std::uint32_t kKeepAll = kIdxTopK;
+// The most tokens an engine can be made for, and how many it is made for if not told.
+constexpr std::uint32_t kMaxLength = 32768;
+constexpr std::uint32_t kDefaultLength = 16384;
+// A step up to kKeepAll only looks at the rows in use, in steps of 256 cells and 64 blocks. These
+// are the lengths of llama.cpp's mask and block list, and of the dumps at any length.
 // note(johnkimec): get_n_kv in llama-kv-cache.cpp, and kpool_pad in llama-memory-hybrid-idx.cpp,
 // which always leaves one block row unused.
 constexpr std::uint32_t kCellStep = 256;
@@ -68,10 +72,7 @@ constexpr std::uint32_t active_cells(std::uint32_t n_tokens) {
 constexpr std::uint32_t active_blocks(std::uint32_t n_tokens) {
     return round_up((n_tokens / kIdxBlock) + 1, kBlockStep);
 }
-constexpr std::uint32_t kIdxRows = active_blocks(kMaxTokens); // 512
-// note(johnkimec): indexer_select keeps every block. it needs a top-k once more than kIdxTopK
-// tokens of blocks can be full.
-static_assert(kIdxRows * kIdxBlock <= kIdxTopK);
+constexpr std::uint32_t kIdxRows = active_blocks(kKeepAll); // 576
 
 constexpr int kPleLayer = 1;              // the only entry of qwen4exp.ple.layers
 constexpr std::uint32_t kPleNgram = 3;    // qwen4exp.ple.ngram_size, tokens hashed together
@@ -97,8 +98,12 @@ constexpr std::uint32_t kBatchMin = 5;
 // of kBatch, where an indexer block and a step of cells start. all its tokens get the active cells
 // of its last one. for the earlier tokens the cells after their own add nothing, see
 // qsa_attn_batch.
-static_assert(kBatch % kCellStep == 0 && kCells % kBatch == 0);
+static_assert(kBatch % kCellStep == 0 && kKeepAll % kBatch == 0);
 static_assert(kBatch % kIdxBlock == 0);
+// Rows of the caches of an engine for max_tokens tokens, one per token. Whole batches.
+constexpr std::uint32_t cache_cells(std::uint32_t max_tokens) {
+    return round_up(max_tokens, kBatch);
+}
 
 // What differs between the tiny and the real model, plus the two constants the kernels take.
 struct Config {

@@ -38,7 +38,7 @@ bool read_prompt(Engine &engine, std::span<const std::uint32_t> prompt,
 
 Generated generate(Engine &engine, const Tokenizer &tokenizer,
                    std::span<const std::uint32_t> prompt, const GenerateOptions &opts) {
-    const std::size_t max_tokens = std::min(opts.max_tokens, kMaxTokens);
+    const std::size_t max_tokens = std::min<std::size_t>(opts.max_tokens, engine.max_tokens());
     if (prompt.empty() || prompt.size() >= max_tokens) {
         throw std::invalid_argument("a prompt of " + std::to_string(prompt.size()) +
                                     " tokens, it can have 1 to " + std::to_string(max_tokens - 1));

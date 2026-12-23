@@ -21,7 +21,8 @@ enum class Stop : std::uint8_t {
 };
 
 struct GenerateOptions {
-    std::size_t max_tokens = kMaxTokens; // the prompt and the answer together
+    // The prompt and the answer together. Never more than the engine's own limit.
+    std::size_t max_tokens = kMaxLength;
     // nullptr for the most likely token each time, which the GPU picks itself.
     Sampler *sampler = nullptr;
     std::function<void(std::uint32_t)> on_token = [](std::uint32_t) {}; // each token of the answer

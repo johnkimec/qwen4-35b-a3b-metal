@@ -4,6 +4,8 @@
 #include <metal_stdlib>
 using namespace metal;
 
+constant uint kKeepAll = 2048; // tokens, as in src/config.h
+
 // Same layout as SplitArgs in src/kernel_args.h.
 struct SplitArgs {
     uint n_heads;
@@ -168,9 +170,18 @@ kernel void indexer_new_key(device const half* cache [[buffer(0)]],
     const uint n_pairs = a.n_rot / 2;
     const uint pair = i % n_pairs;
     const float inv_ndims = -1.0f / float(a.n_rot);
-    const float theta = float(a.pool_first) * pow(a.freq_base, inv_ndims * float(2 * pair));
-    const float c = cos(theta);
-    const float s = sin(theta);
+    const float freq = pow(a.freq_base, inv_ndims * float(2 * pair));
+    float c;
+    float s;
+    if (a.pool_first < kKeepAll) {
+        const float theta = float(a.pool_first) * freq;
+        c = cos(theta);
+        s = sin(theta);
+    } else { // as in rope_rounded
+        const float theta = times(float(a.pool_first), freq);
+        c = cos(theta);
+        s = sin(theta);
+    }
     const float x0 = key[pair];
     const float x1 = key[pair + n_pairs];
     y[i] = i < n_pairs ? x0 * c - x1 * s : x0 * s + x1 * c;
@@ -189,8 +200,8 @@ kernel void indexer_new_key(device const half* cache [[buffer(0)]],
 //
 // indexer_sel: 0 for the cells the attention reads, -inf for the others. Kept are the cells of
 // every scored block and the tokens after the last full block.
-// note(johnkimec): llama.cpp keeps the 512 best blocks. 2047 tokens have at most 511, so all of
-// them make the cut and none is ranked. past 512 blocks (2052 tokens) this needs a real top-k.
+// note(johnkimec): llama.cpp keeps the 512 best blocks. this kernel runs up to 2048 tokens, which
+// have at most 512, so none is ranked. after that indexer_scores and top_blocks run instead.
 // note(johnkimec): tests score >= 0, not score > -inf. a scored block is a sum of values >= 0, and
 // fast math may assume there is no inf.
 kernel void indexer_select(device const half4* cache [[buffer(0)]],
@@ -482,8 +493,8 @@ constant uint kTokenHeads = 8; // query heads per token, all that read one K and
 // sums run in another order than there, so the last bits differ from the one-token path.
 // note(johnkimec): with fewer than 4 tokens left the rest of the 4 are worked out too, from
 // whatever q holds there. part_out has room for them and nothing reads them.
-// note(johnkimec): a token reads the cells up to its own. the indexer keeps every block below 2048
-// tokens (indexer_mask), so its scores are not needed here. past that, this needs the real mask.
+// note(johnkimec): a token reads the cells up to its own. every block is kept up to 2048 tokens, so
+// the indexer's scores are not needed here. qsa_attn_top is for the tokens after that.
 kernel void qsa_attn_batch(device const float4* q  [[buffer(0)]],
                            device const half4* k   [[buffer(1)]],
                            device const half4* v   [[buffer(2)]],
@@ -616,4 +627,355 @@ kernel void qsa_attn_batch(device const float4* q  [[buffer(0)]],
         }
     }
     mine[n4] = float4(top, sum, 0.0f, 0.0f);
+}
+
+// The steps below are for tokens at position 2048 or later, one of them or a batch. A token reads
+// the 512 best blocks (build_qsa_sel) and the up to 3 tokens after the last full block.
+
+// rope_batch with the angle as an fp32 number before its cos and sin, as in llama.cpp's
+// kernel_rope_multi, where it goes through a branch (rope_yarn in rope.metal).
+// note(johnkimec): rope and rope_batch leave the product to fast math, which works it into the first
+// step of cos and sin. the last bit of an angle grows with the position, so their results are 2e-5
+// off llama.cpp's at 2046 tokens and 1.6e-4 at 16300. these are bit-equal.
+kernel void rope_rounded(device const float* x     [[buffer(0)]],
+                         device float* y           [[buffer(1)]],
+                         constant RopeBatchArgs& a [[buffer(2)]],
+                         uint i [[thread_position_in_grid]]) {
+    const uint d = i % a.head_dim;
+    if (d >= a.n_rot) {
+        y[i] = x[i];
+        return;
+    }
+    const uint n_pairs = a.n_rot / 2;
+    const uint pair = d % n_pairs;
+    const float inv_ndims = -1.0f / float(a.n_rot);
+    const float pos = float(a.pos + i / a.n * a.pos_step);
+    const float theta = times(pos, pow(a.freq_base, inv_ndims * float(2 * pair)));
+    const float c = cos(theta);
+    const float s = sin(theta);
+    const float x0 = x[i - d + pair];
+    const float x1 = x[i - d + pair + n_pairs];
+    y[i] = d < n_pairs ? x0 * c - x1 * s : x0 * s + x1 * c;
+}
+
+constant uint kTop = 512;       // blocks a token reads, as kTopBlocks in src/config.h
+constant uint kBlockCells = 4;  // tokens per block, as kIdxBlock
+constant uint kAttnDim4 = 64;   // float4s of a query, K or V head
+constant uint kRowDim4 = 128;   // float4s of a K or V cache row, 2 heads
+constant uint kHeadsPerKv = 8;  // query heads that read one K and V head
+
+// Same layout as TopArgs in src/kernel_args.h.
+struct TopArgs {
+    uint pos;     // the first token's position
+    uint row;     // scores per token in the score buffer
+    uint run;     // chunks of 32 cells per SIMD group in qsa_attn_top
+    uint n_parts; // parts per query, a multiple of 8
+    float scale;  // 1 / sqrt(numbers per head)
+};
+
+// indexer_score of each full block, as in indexer_select. One SIMD group per 32 blocks (grid x) and
+// token (grid y).
+// note(johnkimec): lane t keeps the score of block t, and 8 keys are read before any is used, as in
+// attn_chunk.
+kernel void indexer_scores(device const half4* cache [[buffer(0)]],
+                           device const float4* q    [[buffer(1)]],
+                           device float* score       [[buffer(2)]],
+                           constant TopArgs& a       [[buffer(3)]],
+                           uint2 group [[threadgroup_position_in_grid]],
+                           uint lane   [[thread_index_in_simdgroup]]) {
+    constexpr uint kN4 = 32; // half4s of a key, one per lane. a cache row is two keys
+    constexpr uint kHeads = 4;
+    const uint n_blocks = (a.pos + group.y + 1) / kBlockCells;
+    const uint b0 = group.x * 32;
+    if (b0 >= n_blocks) {
+        return;
+    }
+    float4 qh[kHeads];
+    UNROLL for (uint h = 0; h < kHeads; ++h) {
+        const half4 r = half4(q[(group.y * kHeads + h) * kN4 + lane]);
+        qh[h] = float4(r);
+    }
+    device const half4* keys = cache + ulong(b0) * kBlockCells * 2 * kN4;
+    float mine = 0.0f;
+    UNROLL for (uint t0 = 0; t0 < 32; t0 += 8) {
+        half4 key[8];
+        UNROLL for (uint t = 0; t < 8; ++t) {
+            // The pooled key is the second half of the block's last row.
+            key[t] = keys[((t0 + t) * kBlockCells + kBlockCells - 1) * 2 * kN4 + kN4 + lane];
+        }
+        UNROLL for (uint t = 0; t < 8; ++t) {
+            float sum = 0.0f;
+            UNROLL for (uint h = 0; h < kHeads; ++h) {
+                sum += max(simd_sum(dot(qh[h], float4(key[t]))), 0.0f) * a.scale;
+            }
+            mine = lane == t0 + t ? sum : mine;
+        }
+    }
+    if (b0 + lane < n_blocks) {
+        score[group.y * a.row + b0 + lane] = mine;
+    }
+}
+
+// The kTop blocks with the largest scores, their numbers rising. One threadgroup per token.
+// Follows kernel_top_k_f32_i32 (argsort.metal in ggml-metal). 4 passes over the scores' bits find
+// the smallest score that is kept, 8 bits at a time from the top. If more blocks have exactly that
+// score than there is room for, the lowest numbers are kept.
+// note(johnkimec): a score is a sum of values >= 0, so its bits order as the number does. the sign
+// is masked off, since fast math may turn 0 into -0.
+kernel void top_blocks(device const uint* score [[buffer(0)]],
+                       device uint* blocks      [[buffer(1)]],
+                       constant TopArgs& a      [[buffer(2)]],
+                       uint token [[threadgroup_position_in_grid]],
+                       uint tid   [[thread_index_in_threadgroup]],
+                       uint n_tid [[threads_per_threadgroup]],
+                       uint sg    [[simdgroup_index_in_threadgroup]],
+                       uint lane  [[thread_index_in_simdgroup]]) {
+    constexpr uint kBins = 256;
+    constexpr uint kSign = 0x7fffffff;
+    threadgroup atomic_uint bins[kBins];
+    threadgroup uint found[2]; // the bin of the last score kept, and the scores in the bins above
+    const uint n = (a.pos + token + 1) / kBlockCells;
+    device const uint* mine = score + ulong(token) * a.row;
+    device uint* out = blocks + ulong(token) * kTop;
+
+    uint cut = 0;     // the bits of the smallest score kept, found so far
+    uint room = kTop; // blocks still to take from the scores that start with these bits
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (uint b = tid; b < kBins; b += n_tid) {
+            atomic_store_explicit(&bins[b], 0, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint above = shift == 24 ? 0 : 0xffffffff << (shift + 8);
+        for (uint b = tid; b < n; b += n_tid) {
+            const uint s = mine[b] & kSign;
+            if ((s & above) == cut) {
+                atomic_fetch_add_explicit(&bins[s >> shift & 0xff], 1, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            // Each lane has 8 bins, the largest scores first.
+            uint count[8];
+            uint sum = 0;
+            for (uint j = 0; j < 8; ++j) {
+                count[j] = atomic_load_explicit(&bins[kBins - 1 - 8 * lane - j],
+                                                memory_order_relaxed);
+                sum += count[j];
+            }
+            uint before = simd_prefix_exclusive_sum(sum);
+            if (before < room && before + sum >= room) {
+                uint j = 0;
+                while (before + count[j] < room) {
+                    before += count[j];
+                    ++j;
+                }
+                found[0] = kBins - 1 - 8 * lane - j;
+                found[1] = before;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        cut |= found[0] << shift;
+        room -= found[1];
+    }
+
+    // Each thread has a stretch of blocks. The blocks kept in the stretches before give its place.
+    threadgroup uint2 totals[8]; // per SIMD group, the scores above the cut and at it
+    const uint each = (n + n_tid - 1) / n_tid;
+    const uint first = min(tid * each, n);
+    const uint last = min(first + each, n);
+    uint2 kept = 0;
+    for (uint b = first; b < last; ++b) {
+        const uint s = mine[b] & kSign;
+        kept += uint2(s > cut, s == cut);
+    }
+    uint2 before = simd_prefix_exclusive_sum(kept);
+    const uint2 all = simd_sum(kept);
+    if (lane == 0) {
+        totals[sg] = all;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 0; s < sg; ++s) {
+        before += totals[s];
+    }
+    for (uint b = first; b < last; ++b) {
+        const uint s = mine[b] & kSign;
+        if (s > cut || (s == cut && before.y < room)) {
+            out[before.x + min(before.y, room)] = b;
+        }
+        before += uint2(s > cut, s == cut);
+    }
+}
+
+// qsa_attn over the cells of a token's blocks. One SIMD group for a.run chunks of 32 cells (grid x)
+// and the 8 query heads of a token that read one K and V head (grid y). qsa_attn_merge finishes the
+// queries as if they were heads of one token.
+// Chunks 0 to 63 are 8 blocks each, chunk 64 the tokens after the last full block. There is no
+// other, and a part without a cell adds nothing in the merge.
+// note(johnkimec): each token has blocks of its own, so tokens do not share the reads of K and V as
+// in qsa_attn_batch. in the real model 4 tokens in a row need 1.24 times the blocks of one at 2916
+// tokens.
+kernel void qsa_attn_top(device const float4* q    [[buffer(0)]],
+                         device const half4* k     [[buffer(1)]],
+                         device const half4* v     [[buffer(2)]],
+                         device const uint* blocks [[buffer(3)]],
+                         device float4* part_out   [[buffer(4)]],
+                         constant TopArgs& a       [[buffer(5)]],
+                         uint2 group [[threadgroup_position_in_grid]],
+                         uint lane   [[thread_index_in_simdgroup]]) {
+    constexpr uint kN = 32;     // cells per chunk, and numbers of a head per turn
+    constexpr uint kN4 = kN / 4;
+    constexpr uint kQ = kHeadsPerKv;
+    constexpr uint kMaxRun = 4;
+    constexpr uint kTailChunk = kTop * kBlockCells / kN;
+    const uint token = group.y / 2;
+    const uint kv_head = group.y % 2;
+    const uint query = (token * 2 + kv_head) * kQ;
+    const uint pos = a.pos + token;
+    const uint n_tail = (pos + 1) % kBlockCells;
+    const uint size = part_size(kAttnDim4);
+    const uint first = group.x * a.run;
+    const uint n_chunks = kTailChunk + (n_tail > 0 ? 1 : 0);
+    const uint n_run = first < n_chunks ? min(a.run, n_chunks - first) : 0;
+    device float4* mine = part_out + (query * a.n_parts + group.x) * size;
+    if (n_run == 0) {
+        UNROLL for (uint h = 0; h < kQ; ++h) {
+            for (uint i = lane; i < kAttnDim4; i += kN) {
+                mine[h * a.n_parts * size + i] = float4(0.0f);
+            }
+            if (lane == 0) {
+                mine[h * a.n_parts * size + kAttnDim4] = float4(-FLT_MAX / 2, 0.0f, 0.0f, 0.0f);
+            }
+        }
+        return;
+    }
+
+    threadgroup float queries[kQ * kN];       // query by number
+    threadgroup float cells[kN * kN];         // cell by number, lane t has cell t
+    threadgroup float scores[kQ * kN * kMaxRun]; // query by cell
+    threadgroup float4 weights[kN * kMaxRun * kQ / 4]; // cell by query
+    threadgroup uint rows[kN * kMaxRun];      // cache rows
+    threadgroup float4* my_cell = (threadgroup float4*)(cells + lane * kN);
+    bool kept[kMaxRun];
+    q += query * kAttnDim4;
+    k += kv_head * kAttnDim4;
+    v += kv_head * kAttnDim4 + lane;
+
+    for (uint r = 0; r < n_run; ++r) {
+        const uint chunk = first + r;
+        uint row;
+        if (chunk < kTailChunk) {
+            row = blocks[token * kTop + chunk * (kN / kBlockCells) + lane / kBlockCells] *
+                      kBlockCells + lane % kBlockCells;
+            kept[r] = true;
+        } else {
+            kept[r] = lane < n_tail;
+            row = kept[r] ? pos + 1 - n_tail + lane : pos;
+        }
+        rows[r * kN + lane] = row;
+        device const half4* my_k = k + ulong(row) * kRowDim4;
+
+        simdgroup_float8x8 acc[4]; // query by cell
+        UNROLL for (uint j = 0; j < 4; ++j) {
+            acc[j] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+        for (uint d4 = 0; d4 < kAttnDim4; d4 += kN4) {
+            half4 qh[2]; // f16 as in qsa_attn
+            half4 kh[kN4];
+            UNROLL for (uint i = 0; i < 2; ++i) {
+                const uint e = lane * 2 + i;
+                qh[i] = half4(q[e / kN4 * kAttnDim4 + d4 + e % kN4]);
+            }
+            UNROLL for (uint i = 0; i < kN4; ++i) {
+                kh[i] = my_k[d4 + i];
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            UNROLL for (uint i = 0; i < 2; ++i) {
+                ((threadgroup float4*)queries)[lane * 2 + i] = float4(qh[i]);
+            }
+            UNROLL for (uint i = 0; i < kN4; ++i) {
+                my_cell[i] = float4(kh[i]);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            UNROLL for (uint e = 0; e < 4; ++e) {
+                simdgroup_float8x8 qm;
+                simdgroup_float8x8 km[4];
+                simdgroup_load(qm, queries + e * 8, kN);
+                UNROLL for (uint j = 0; j < 4; ++j) {
+                    simdgroup_load(km[j], cells + j * 8 * kN + e * 8, kN, ulong2(0), true);
+                }
+                UNROLL for (uint j = 0; j < 4; ++j) {
+                    simdgroup_multiply_accumulate(acc[j], qm, km[j], acc[j]);
+                }
+            }
+        }
+        UNROLL for (uint j = 0; j < 4; ++j) {
+            simdgroup_store(acc[j], scores + r * kN + j * 8, kN * kMaxRun);
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    // The softmax over all of these cells. Each lane has one cell of every chunk.
+    float top[kQ];
+    float sum[kQ];
+    UNROLL for (uint h = 0; h < kQ; ++h) {
+        top[h] = -FLT_MAX / 2;
+        for (uint r = 0; r < n_run; ++r) {
+            const float s = scores[(h * kMaxRun + r) * kN + lane] * a.scale;
+            top[h] = kept[r] ? max(top[h], s) : top[h];
+        }
+        top[h] = simd_max(top[h]);
+        sum[h] = 0.0f;
+    }
+    for (uint r = 0; r < n_run; ++r) {
+        float4 w[kQ / 4];
+        UNROLL for (uint h = 0; h < kQ; ++h) {
+            const float s = scores[(h * kMaxRun + r) * kN + lane] * a.scale;
+            const float weight = kept[r] ? exp(s - top[h]) : 0.0f;
+            w[h / 4][h % 4] = weight;
+            sum[h] += weight;
+        }
+        UNROLL for (uint i = 0; i < kQ / 4; ++i) {
+            weights[(r * kN + lane) * (kQ / 4) + i] = w[i];
+        }
+    }
+    UNROLL for (uint h = 0; h < kQ; ++h) {
+        sum[h] = simd_sum(sum[h]);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    // The weighted sums of v. Each lane has 8 numbers of the head.
+    float4 o[kQ][kParts];
+    UNROLL for (uint h = 0; h < kQ; ++h) {
+        UNROLL for (uint j = 0; j < kParts; ++j) {
+            o[h][j] = float4(0.0f);
+        }
+    }
+    for (uint c0 = 0; c0 < n_run * kN; c0 += 8) {
+        half4 vt[8][kParts];
+        UNROLL for (uint c = 0; c < 8; ++c) {
+            device const half4* row = v + ulong(rows[c0 + c]) * kRowDim4;
+            UNROLL for (uint j = 0; j < kParts; ++j) {
+                vt[c][j] = row[32 * j];
+            }
+        }
+        UNROLL for (uint c = 0; c < 8; ++c) {
+            float4 w[kQ / 4];
+            UNROLL for (uint i = 0; i < kQ / 4; ++i) {
+                w[i] = weights[(c0 + c) * (kQ / 4) + i];
+            }
+            UNROLL for (uint h = 0; h < kQ; ++h) {
+                UNROLL for (uint j = 0; j < kParts; ++j) {
+                    o[h][j] += float4(vt[c][j]) * w[h / 4][h % 4];
+                }
+            }
+        }
+    }
+    UNROLL for (uint h = 0; h < kQ; ++h) {
+        UNROLL for (uint j = 0; j < kParts; ++j) {
+            mine[h * a.n_parts * size + lane + 32 * j] = o[h][j];
+        }
+        if (lane == 0) {
+            mine[h * a.n_parts * size + kAttnDim4] = float4(top[h], sum[h], 0.0f, 0.0f);
+        }
+    }
 }

@@ -178,14 +178,15 @@ struct QsaBuffers {
     MTL::Buffer *idx_norm;   // norm.3
     MTL::Buffer *idx_normed; // times indexer.k_norm
     MTL::Buffer *idx_new;    // indexer_pool_k_new
-    MTL::Buffer *idx_k;      // indexer_k, up to 512 x 128
+    MTL::Buffer *idx_k;      // indexer_k, up to kKeepAll tokens
     MTL::Buffer *idx_q_raw;
     MTL::Buffer *idx_q_norm; // norm.4
     MTL::Buffer *idx_q_normed;
     MTL::Buffer *idx_q;      // indexer_q
     MTL::Buffer *score;      // indexer_score
-    MTL::Buffer *mask;       // indexer_sel and kq_mask_qsa
-    MTL::Buffer *attn_parts; // what qsa_attn leaves for qsa_attn_merge
+    MTL::Buffer *mask;       // indexer_sel and kq_mask_qsa, up to kKeepAll tokens
+    MTL::Buffer *blocks;     // uint32, the kTopBlocks blocks read after that, rising
+    MTL::Buffer *attn_parts; // what qsa_attn or qsa_attn_top leaves for qsa_attn_merge
     MTL::Buffer *pregate;    // attn_pregate
     MTL::Buffer *gate_sig;   // gate_sigmoid
     MTL::Buffer *gated;      // attn_gated
@@ -216,7 +217,8 @@ struct QsaLayer {
     QsaBuffers qb;
 };
 
-QsaLayer make_qsa_layer(const gguf::Model &f, int n, std::uint32_t n_experts,
+// With caches for n_cells tokens.
+QsaLayer make_qsa_layer(const gguf::Model &f, int n, std::uint32_t n_experts, std::uint32_t n_cells,
                         const NewFloats &floats);
 
 using Layer = std::variant<DeltaNetLayer, QsaLayer>;

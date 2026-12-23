@@ -18,13 +18,14 @@ std::uint32_t blocks_of(std::uint64_t vocab) {
     return static_cast<std::uint32_t>((vocab + kPickBlock - 1) / kPickBlock);
 }
 
-Picker make_picker(const NewFloats &floats, const PleHash &hash, std::uint64_t vocab) {
+Picker make_picker(const NewFloats &floats, const PleHash &hash, std::uint64_t vocab,
+                   std::uint32_t max_tokens) {
     constexpr std::uint32_t kTopFloats = sizeof(Top2) / sizeof(float);
     const Picker p{
         .blocks = floats(blocks_of(vocab) * kTopFloats),
         .hash = floats(sizeof(PleHash) / sizeof(float)),
-        .seen = floats(kMaxTokens + 1),
-        .top = floats(kMaxTokens * kTopFloats),
+        .seen = floats(max_tokens + 1),
+        .top = floats(max_tokens * kTopFloats),
     };
     if (p.hash != nullptr) {
         std::memcpy(p.hash->contents(), &hash, sizeof(hash));
@@ -38,6 +39,14 @@ MTL::Device *default_device() {
         throw std::runtime_error("no Metal device");
     }
     return device;
+}
+
+std::uint32_t checked_length(std::uint32_t max_tokens) {
+    if (max_tokens == 0 || max_tokens > kMaxLength) {
+        throw std::invalid_argument("the length has to be 1 to " + std::to_string(kMaxLength) +
+                                    " tokens");
+    }
+    return max_tokens;
 }
 
 } // namespace
@@ -128,6 +137,10 @@ Pipelines Engine::load_pipelines() {
         .qsa_attn = load("qsa.metal", "qsa_attn"),
         .qsa_attn_merge = load("qsa.metal", "qsa_attn_merge"),
         .attn_gate = load("qsa.metal", "attn_gate"),
+        .rope_rounded = load("qsa.metal", "rope_rounded"),
+        .indexer_scores = load("qsa.metal", "indexer_scores"),
+        .top_blocks = load("qsa.metal", "top_blocks"),
+        .qsa_attn_top = load("qsa.metal", "qsa_attn_top"),
         .matvec_r8 = load("q8_0_matvec.metal", "q8_0_matvec_r8"),
         .block_top_two = load("next.metal", "block_top_two"),
         .pick_next = load("next.metal", "pick_next"),
@@ -188,7 +201,7 @@ std::vector<Layer> Engine::make_layers(const gguf::Model &f, bool ref_f16_inputs
             layers.emplace_back(make_deltanet_layer(f, n, config_.n_experts, floats));
             continue;
         }
-        QsaLayer layer = make_qsa_layer(f, n, config_.n_experts, floats);
+        QsaLayer layer = make_qsa_layer(f, n, config_.n_experts, cache_cells(max_tokens_), floats);
         if (ref_f16_inputs) {
             layer.qb.f16 = f16_input_buffers(floats);
         }
@@ -198,8 +211,9 @@ std::vector<Layer> Engine::make_layers(const gguf::Model &f, bool ref_f16_inputs
 }
 
 Engine::Engine(const gguf::Model &f, const Config &config, const EngineOptions &opts)
-    : pool_(NS::AutoreleasePool::alloc()->init()), config_(config), embd_(embedding_table(f)),
-      vocab_(embd_.ne[1]), head_gamma_(need(f, "output_hc_norm.weight", gguf::Type::F32, kHc, 1)),
+    : pool_(NS::AutoreleasePool::alloc()->init()), config_(config),
+      max_tokens_(checked_length(opts.max_tokens)), embd_(embedding_table(f)), vocab_(embd_.ne[1]),
+      head_gamma_(need(f, "output_hc_norm.weight", gguf::Type::F32, kHc, 1)),
       head_down_(need(f, "output_hc_down.weight", gguf::Type::BF16, kHc, kLowRank)),
       head_up_(need(f, "output_hc_up.weight", gguf::Type::BF16, kLowRank, kHc)),
       output_w_(need(f, "output.weight", gguf::Type::Q8_0, kEmbd, vocab_)),
@@ -213,17 +227,21 @@ Engine::Engine(const gguf::Model &f, const Config &config, const EngineOptions &
       layers_(make_layers(f, opts.ref_f16_inputs)),
       head_mix_(mix_buffers([this](std::uint32_t n) { return new_floats(n); })),
       logits_(new_floats(static_cast<std::uint32_t>(vocab_))),
-      pick_(make_picker([this](std::uint32_t n) { return new_floats(n); }, ple_hash_, vocab_)),
-      pregate_copy_(layers_.size(), nullptr), plan_(access_), layer_first_(layers_.size()),
-      layer_links_(layers_.size()), picks_(opts.picks) {
+      pick_(make_picker([this](std::uint32_t n) { return new_floats(n); }, ple_hash_, vocab_,
+                        max_tokens_)),
+      kept_(layers_.size()), plan_{.enc = Encoder(access_), .layer_first = {}},
+      top_plan_{.enc = Encoder(access_), .layer_first = {}}, layer_links_(layers_.size()),
+      picks_(opts.picks) {
     if (opts.batch) {
-        batch_ =
-            batch_buffers([this](std::uint32_t n) { return new_floats(n); }, config_.n_experts);
+        batch_ = batch_buffers([this](std::uint32_t n) { return new_floats(n); }, config_.n_experts,
+                               cache_cells(max_tokens_));
     }
     // The last layer works attn_pregate out for one token only.
-    for (std::size_t i = 0; i < opts.keep_pregate.size() && i + 1 < layers_.size(); ++i) {
-        if (opts.keep_pregate[i] && std::holds_alternative<QsaLayer>(layers_[i])) {
-            pregate_copy_[i] = new_floats(kBatch * kAttnOut);
+    for (std::size_t i = 0; i < opts.keep_batch.size() && i + 1 < layers_.size(); ++i) {
+        if (opts.keep_batch[i] && std::holds_alternative<QsaLayer>(layers_[i])) {
+            kept_[i] = {.pregate = new_floats(kBatch * kAttnOut),
+                        .score = new_floats(kBatch * cache_cells(max_tokens_) / kIdxBlock),
+                        .blocks = new_floats(kBatch * kTopBlocks)};
         }
     }
     if (std::ranges::find(buffers_, nullptr) != buffers_.end()) {
@@ -242,7 +260,10 @@ Engine::Engine(const gguf::Model &f, const Config &config, const EngineOptions &
     const std::chrono::duration<double, std::milli> map_ms =
         std::chrono::steady_clock::now() - map_start;
     map_ms_ = map_ms.count();
-    record();
+    record(plan_, 0);
+    if (max_tokens_ > kKeepAll) {
+        record(top_plan_, kKeepAll);
+    }
 }
 
 Engine::~Engine() {
@@ -284,15 +305,28 @@ std::vector<MTL::Buffer *> Engine::state() const {
 
 void Engine::reset() {
     drop_steps();
-    for (MTL::Buffer *b : state()) {
-        std::memset(b->contents(), 0, b->length());
+    const auto zero = [](MTL::Buffer *b, std::size_t bytes) {
+        std::memset(b->contents(), 0, bytes);
+    };
+    zero(ple_.hist, ple_.hist->length());
+    for (const Layer &layer : layers_) {
+        if (const auto *deltanet = std::get_if<DeltaNetLayer>(&layer)) {
+            zero(deltanet->db.conv_state, deltanet->db.conv_state->length());
+            zero(deltanet->db.gdn_state, deltanet->db.gdn_state->length());
+        } else {
+            const QsaBuffers &b = std::get<QsaLayer>(layer).qb;
+            for (MTL::Buffer *cache : {b.k_cache, b.v_cache, b.idx_cache}) {
+                zero(cache, cache->length() / cache_cells(max_tokens_) * used_rows_);
+            }
+        }
     }
+    used_rows_ = 0;
 }
 
-// QSA layer i at position pos, into the plan. Its arguments, cache offsets and sizes are the only
-// things that change from token to token.
-void Engine::encode_qsa_layer(std::size_t i, std::uint32_t pos) {
-    encode_layer(plan_, p_, weights_, std::get<QsaLayer>(layers_[i]), layer_links_[i],
+// QSA layer i at position pos. Its arguments, cache offsets and sizes are the only things that
+// change from token to token.
+void Engine::encode_qsa_layer(Encoder &enc, std::size_t i, std::uint32_t pos) {
+    encode_layer(enc, p_, weights_, std::get<QsaLayer>(layers_[i]), layer_links_[i],
                  {.eps = config_.eps, .freq_base = config_.freq_base, .pos = pos});
 }
 
@@ -308,46 +342,47 @@ void Engine::encode_head(Encoder &enc, MTL::Buffer *in) {
 
 // The step's two largest logits (to pick_.top), and what the next step reads, the token and its PLE
 // rows.
-void Engine::encode_pick(std::uint32_t pos) {
+void Engine::encode_pick(Encoder &enc, std::uint32_t pos) {
     const PickArgs args{static_cast<std::uint32_t>(vocab_), blocks_of(vocab_), pos};
-    plan_.group("rest");
-    plan_.setComputePipelineState(p_.block_top_two);
-    plan_.setBuffer(logits_, 0, 0);
-    plan_.setBuffer(pick_.blocks, 0, 1);
-    plan_.setBytes(&args, sizeof(args), 2);
-    plan_.dispatchThreadgroups(MTL::Size(args.n_blocks, 1, 1), MTL::Size(kSimdWidth, 1, 1));
-    plan_.setComputePipelineState(p_.pick_next);
-    plan_.setBuffer(pick_.blocks, 0, 0);
-    plan_.setBuffer(pick_.hash, 0, 1);
-    plan_.setBuffer(pick_.seen, 0, 2);
-    plan_.setBuffer(token_, 0, 3);
-    plan_.setBuffer(ple_.row_ids, 0, 4);
-    plan_.setBuffer(pick_.top, 0, 5);
-    plan_.setBytes(&args, sizeof(args), 6);
-    plan_.dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(kSimdWidth, 1, 1));
+    enc.group("rest");
+    enc.setComputePipelineState(p_.block_top_two);
+    enc.setBuffer(logits_, 0, 0);
+    enc.setBuffer(pick_.blocks, 0, 1);
+    enc.setBytes(&args, sizeof(args), 2);
+    enc.dispatchThreadgroups(MTL::Size(args.n_blocks, 1, 1), MTL::Size(kSimdWidth, 1, 1));
+    enc.setComputePipelineState(p_.pick_next);
+    enc.setBuffer(pick_.blocks, 0, 0);
+    enc.setBuffer(pick_.hash, 0, 1);
+    enc.setBuffer(pick_.seen, 0, 2);
+    enc.setBuffer(token_, 0, 3);
+    enc.setBuffer(ple_.row_ids, 0, 4);
+    enc.setBuffer(pick_.top, 0, 5);
+    enc.setBytes(&args, sizeof(args), 6);
+    enc.dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(kSimdWidth, 1, 1));
 }
 
-// One token's dispatches into the plan.
-void Engine::record() {
+// The dispatches of the token at position pos.
+void Engine::record(Plan &plan, std::uint32_t pos) {
+    Encoder &enc = plan.enc;
     const EmbedArgs embed_args{kEmbd, kStreams};
-    plan_.group("rest");
+    enc.group("rest");
     // Embedding: x, and the streams as 4 copies of it (hc_init).
-    plan_.setComputePipelineState(p_.embed);
-    weights_.bind(plan_, embd_, 0);
-    plan_.setBuffer(token_, 0, 1);
-    plan_.setBuffer(x_, 0, 2);
-    plan_.setBuffer(streams_, 0, 3);
-    plan_.setBytes(&embed_args, sizeof(embed_args), 4);
-    plan_.dispatchThreads(MTL::Size(kEmbd, 1, 1), MTL::Size(256, 1, 1));
+    enc.setComputePipelineState(p_.embed);
+    weights_.bind(enc, embd_, 0);
+    enc.setBuffer(token_, 0, 1);
+    enc.setBuffer(x_, 0, 2);
+    enc.setBuffer(streams_, 0, 3);
+    enc.setBytes(&embed_args, sizeof(embed_args), 4);
+    enc.dispatchThreads(MTL::Size(kEmbd, 1, 1), MTL::Size(256, 1, 1));
 
     const std::size_t n_layers = layers_.size();
     MTL::Buffer *in = streams_; // each layer's input, the output of the one before
     for (std::size_t i = 0; i < n_layers; ++i) {
         if (i == kPleLayer) {
-            encode_ple(plan_, p_, weights_, ple_, in, config_.eps);
+            encode_ple(enc, p_, weights_, ple_, in, config_.eps);
             in = ple_.streams;
         }
-        layer_first_[i] = plan_.size();
+        plan.layer_first.push_back(enc.size());
         // PLE changes the streams between two layers, so a norm before it would be of no use.
         layer_links_[i] = {.in = in, .normed = i > 0 && i != kPleLayer, .next = std::nullopt};
         if (i + 1 == n_layers) {
@@ -358,39 +393,41 @@ void Engine::record() {
                            layers_[i + 1]);
         }
         if (const auto *deltanet = std::get_if<DeltaNetLayer>(&layers_[i])) {
-            encode_layer(plan_, p_, weights_, *deltanet, layer_links_[i], config_.eps);
+            encode_layer(enc, p_, weights_, *deltanet, layer_links_[i], config_.eps);
         } else {
-            encode_qsa_layer(i, 0);
+            encode_qsa_layer(enc, i, pos);
         }
         in = std::visit([](const auto &l) { return l.b.out; }, layers_[i]);
     }
     last_streams_ = in;
-    encode_head(plan_, nullptr);
-    pick_first_ = plan_.size();
+    encode_head(enc, nullptr);
+    plan.pick_first = enc.size();
     if (picks_) {
-        encode_pick(0);
+        encode_pick(enc, pos);
     }
 }
 
 // The command buffer of one step.
 MTL::CommandBuffer *Engine::encode_step(std::size_t pos) {
-    if (pos >= kMaxTokens) {
+    if (pos >= max_tokens_) {
         throw std::logic_error("no step at position " + std::to_string(pos) +
                                ", the caches are full");
     }
+    used_rows_ = std::max(used_rows_, pos + 1);
     const auto at = static_cast<std::uint32_t>(pos);
+    Plan &plan = at < kKeepAll ? plan_ : top_plan_;
     for (std::size_t i = 0; i < layers_.size(); ++i) {
         if (std::holds_alternative<QsaLayer>(layers_[i])) {
-            plan_.rewrite(layer_first_[i]);
-            encode_qsa_layer(i, at);
+            plan.enc.rewrite(plan.layer_first[i]);
+            encode_qsa_layer(plan.enc, i, at);
         }
     }
     if (picks_) {
-        plan_.rewrite(pick_first_);
-        encode_pick(at);
+        plan.enc.rewrite(plan.pick_first);
+        encode_pick(plan.enc, at);
     }
-    plan_.end_rewrite();
-    return encode_pass(queue_, plan_, profile());
+    plan.enc.end_rewrite();
+    return encode_pass(queue_, plan.enc, profile());
 }
 
 // The token and its PLE rows, which the next step reads.
@@ -404,10 +441,11 @@ void Engine::set_inputs(std::span<const std::uint32_t> seen) {
 
 void Engine::read_batch(std::span<const std::uint32_t> seen, std::size_t n, bool output) {
     const std::size_t first = seen.size() - n;
-    if (!batch_ || n == 0 || n > kBatch || first % kBatch != 0 || seen.size() > kMaxTokens) {
+    if (!batch_ || n == 0 || n > kBatch || first % kBatch != 0 || seen.size() > max_tokens_) {
         throw std::logic_error("read_batch: a batch of " + std::to_string(n) + " at position " +
                                std::to_string(first));
     }
+    used_rows_ = std::max(used_rows_, seen.size());
     std::memcpy(batch_->tokens->contents(), &seen[first], n * sizeof(std::uint32_t));
     for (std::size_t t = 0; t < n; ++t) {
         const auto rows = ple_rows(ple_hash_, seen.first(first + t + 1));
@@ -420,7 +458,7 @@ void Engine::read_batch(std::span<const std::uint32_t> seen, std::size_t n, bool
                      {.eps = config_.eps,
                       .freq_base = config_.freq_base,
                       .pos = static_cast<std::uint32_t>(first)},
-                     static_cast<std::uint32_t>(n), embd_, layers_, ple_, pregate_copy_, output);
+                     static_cast<std::uint32_t>(n), embd_, layers_, ple_, kept_, output);
     if (output) {
         // The last token's streams to where the one-token path has them.
         const EltArgs copy_args{kHc, 1.0F};

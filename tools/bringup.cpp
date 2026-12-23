@@ -12,6 +12,9 @@
 // refs/tiny-metal/manifest.json), one per step. With --generate only the prompt is fed, then the
 // engine's own greedy tokens, which must equal the reference's. The prompt is then read in batches,
 // which dump no tensors but the logits after the prompt. --no-batch reads it one token at a time.
+// --length is the most tokens the engine makes room for. With --follow the reference's tokens are
+// fed after the prompt too, so every step can be compared, also after one where the engine picks
+// another. Such a run succeeds with other tokens too, reference/compare_blocks.py judges them.
 //
 // The QSA layer rounds six tensors to f16, as the reference does. With --ref-f16-inputs the
 // reference's own values are rounded instead of the engine's, so an input error of 1e-6 cannot
@@ -163,6 +166,38 @@ void dump_layer(qwen4::Dump &dump, const DeltaNetLayer &layer, const StatesBefor
                {kVHeads, kHeadDim, kHeadDim});
 }
 
+// What the indexer leaves for a token, in llama.cpp's form.
+struct BlockChoice {
+    std::vector<float> k;     // indexer_k
+    std::vector<float> score; // indexer_score
+    std::vector<float> mask;  // indexer_sel and kq_mask_qsa
+};
+
+// The same tensors as indexer_select writes, for a token after the first kKeepAll. The kernels
+// there leave the scores of the full blocks and the list of the ones that are read.
+BlockChoice block_choice(const QsaBuffers &b, std::uint32_t n_tokens) {
+    constexpr float kOut = -std::numeric_limits<float>::infinity();
+    const std::uint32_t n_blocks = n_tokens / kIdxBlock;
+    const std::uint32_t n_rows = active_blocks(n_tokens);
+    BlockChoice out{.k = std::vector<float>(std::size_t{n_rows} * kIdxDim),
+                    .score = std::vector<float>(n_rows, kOut),
+                    .mask = std::vector<float>(active_cells(n_tokens), kOut)};
+    for (std::uint32_t row = 0; row < n_rows; ++row) {
+        const std::size_t cell = row < n_blocks ? (row * kIdxBlock) + kIdxBlock - 1 : n_tokens - 1;
+        std::copy_n(static_cast<const _Float16 *>(b.idx_cache->contents()) +
+                        (((cell * 2) + 1) * kIdxDim),
+                    kIdxDim, out.k.begin() + std::ptrdiff_t{row} * kIdxDim);
+    }
+    std::copy_n(data(b.score), n_blocks, out.score.begin());
+    for (const std::uint32_t block :
+         std::span(static_cast<const std::uint32_t *>(b.blocks->contents()), kTopBlocks)) {
+        std::fill_n(out.mask.begin() + std::ptrdiff_t{block} * kIdxBlock, kIdxBlock, 0.0F);
+    }
+    std::fill(out.mask.begin() + std::ptrdiff_t{n_blocks} * kIdxBlock, out.mask.begin() + n_tokens,
+              0.0F);
+    return out;
+}
+
 // Writes a QSA layer's 57 tensors after n_tokens tokens.
 // note(johnkimec): the repeats of norm are the attention blend, q, K, the pooled key, the indexer
 // query, then the FFN blend. Metal runs the q and K norms before the indexer's, though
@@ -170,6 +205,10 @@ void dump_layer(qwen4::Dump &dump, const DeltaNetLayer &layer, const StatesBefor
 void dump_layer(qwen4::Dump &dump, const QsaLayer &layer, std::uint32_t n_tokens) {
     const std::uint32_t n_cells = active_cells(n_tokens);
     const std::uint32_t n_rows = active_blocks(n_tokens);
+    const BlockChoice top = n_tokens > kKeepAll ? block_choice(layer.qb, n_tokens) : BlockChoice{};
+    const auto choice = [&](MTL::Buffer *b, const std::vector<float> &after) {
+        return n_tokens > kKeepAll ? after.data() : data(b);
+    };
     const auto write = [&](const char *name, MTL::Buffer *b,
                            std::initializer_list<std::int64_t> shape) {
         dump.write(qwen4::layer_name(name, layer.n), data(b), shape);
@@ -191,11 +230,15 @@ void dump_layer(qwen4::Dump &dump, const QsaLayer &layer, std::uint32_t n_tokens
     write("norm", b.idx_norm, {kIdxDim});
     write("indexer_pool_k_new", b.idx_new, {kIdxDim});
     write("norm", b.idx_q_norm, {kIdxHeads, kIdxDim});
-    write("indexer_k", b.idx_k, {n_rows, 1, kIdxDim});
+    const auto write_choice = [&](const char *name, const float *from,
+                                  std::initializer_list<std::int64_t> shape) {
+        dump.write(qwen4::layer_name(name, layer.n), from, shape);
+    };
+    write_choice("indexer_k", choice(b.idx_k, top.k), {n_rows, 1, kIdxDim});
     write("indexer_q", b.idx_q, {kIdxHeads, kIdxDim});
-    write("indexer_score", b.score, {n_rows});
-    write("indexer_sel", b.mask, {n_cells});
-    write("kq_mask_qsa", b.mask, {n_cells});
+    write_choice("indexer_score", choice(b.score, top.score), {n_rows});
+    write_choice("indexer_sel", choice(b.mask, top.mask), {n_cells});
+    write_choice("kq_mask_qsa", choice(b.mask, top.mask), {n_cells});
     write("attn_pregate", b.pregate, {kAttnOut});
     write("gate_reshaped", b.gate, {kAttnOut});
     write("gate_sigmoid", b.gate_sig, {kAttnOut});
@@ -293,12 +336,14 @@ struct Options {
     std::filesystem::path refs;
     std::filesystem::path out;
     bool generate = false;
+    bool follow = false; // with generate
     bool ref_f16_inputs = false;
     bool batch = true; // with generate, read the prompt in batches of up to kBatch tokens
     bool profile = false;
     bool profile_kernels = false;
     std::optional<std::vector<std::uint32_t>> dump_layers; // empty for no dumps
-    bool dump_generated = false; // dump from the prompt's last token on, not every step
+    std::uint32_t length = kDefaultLength; // the most tokens the engine has room for
+    bool dump_generated = false;           // dump from the prompt's last token on, not every step
 };
 
 // "0,3" as {0, 3} and "none" as {}. nullopt if text is neither.
@@ -333,6 +378,8 @@ std::optional<Options> parse_options(std::span<char *const> args) {
     for (const std::string_view a : args.subspan(1)) {
         if (a == "--generate") {
             o.generate = true;
+        } else if (a == "--follow") {
+            o.follow = true;
         } else if (a == "--no-batch") {
             o.batch = false;
         } else if (a == "--profile" || a == "--profile=kernels") {
@@ -345,6 +392,12 @@ std::optional<Options> parse_options(std::span<char *const> args) {
         } else if (constexpr std::string_view kFlag = "--dump-layers="; a.starts_with(kFlag)) {
             o.dump_layers = parse_layers(a.substr(kFlag.size()));
             if (!o.dump_layers) {
+                return std::nullopt;
+            }
+        } else if (constexpr std::string_view kLength = "--length="; a.starts_with(kLength)) {
+            const std::string_view n = a.substr(kLength.size());
+            const auto [end, err] = std::from_chars(n.data(), n.data() + n.size(), o.length);
+            if (err != std::errc{} || end != n.data() + n.size()) {
                 return std::nullopt;
             }
         } else if (a.starts_with("--")) {
@@ -367,10 +420,11 @@ int run_bringup(int argc, char **argv) {
     const std::optional<Options> opts =
         parse_options(std::span(argv, static_cast<std::size_t>(argc)));
     if (!opts) {
-        std::fprintf(stderr,
-                     "usage: bringup model.gguf refs_dir out_dir"
-                     " [--generate [--no-batch] | --ref-f16-inputs] [--dump-layers=0,3 | none]"
-                     " [--dump-generated] [--profile[=kernels]]\n");
+        std::fprintf(
+            stderr,
+            "usage: bringup model.gguf refs_dir out_dir"
+            " [--generate [--no-batch] [--follow] | --ref-f16-inputs] [--dump-layers=0,3 | none]"
+            " [--dump-generated] [--length=tokens] [--profile[=kernels]]\n");
         return 2;
     }
     const bool generate = opts->generate;
@@ -383,12 +437,10 @@ int run_bringup(int argc, char **argv) {
     std::vector<std::uint32_t> tokens = ref.prompt;
     const std::size_t n_steps =
         ref.prompt.size() + (ref.generated.empty() ? 0 : ref.generated.size() - 1);
-    if (n_steps > kMaxTokens) {
-        return qwen4::die(("the caches hold " + std::to_string(kMaxTokens) +
-                           " tokens and this run needs " + std::to_string(n_steps))
-                              .c_str());
+    if (n_steps > opts->length) {
+        return qwen4::die(("this run needs --length=" + std::to_string(n_steps)).c_str());
     }
-    if (!generate) {
+    if (!generate || opts->follow) {
         tokens.insert(tokens.end(), ref.generated.begin(),
                       ref.generated.begin() + static_cast<std::ptrdiff_t>(n_steps - tokens.size()));
     }
@@ -417,14 +469,15 @@ int run_bringup(int argc, char **argv) {
     // note(johnkimec): the GPU picks the tokens only when nothing is dumped or profiled, since both
     // need the CPU between two steps. --no-batch keeps the CPU's pick too, so real-check runs both.
     const bool batch = generate && opts->batch;
-    const bool gpu_picks = batch && !dumping && !opts->profile;
+    const bool gpu_picks = batch && !opts->follow && !dumping && !opts->profile;
     Engine engine(f, config,
-                  {.batch = batch,
+                  {.max_tokens = opts->length,
+                   .batch = batch,
                    .picks = gpu_picks,
                    .ref_f16_inputs = opts->ref_f16_inputs,
                    .profile = opts->profile,
                    .profile_kernels = opts->profile_kernels,
-                   .keep_pregate = generate ? dump_layer_n : std::vector<bool>{}});
+                   .keep_batch = generate ? dump_layer_n : std::vector<bool>{}});
     const std::span<const Layer> layers = engine.layers();
 
     qwen4::Dump dump(dumping ? opts->out : std::filesystem::path());
@@ -461,8 +514,36 @@ int run_bringup(int argc, char **argv) {
     };
 
     // With the dump of the prompt's last token, for each dumped QSA layer: the K and V caches, and
-    // attn_pregate of every prompt token as prompt_attn_pregate.
-    std::vector<std::vector<float>> prompt_pregate(n_layers);
+    // attn_pregate of every prompt token as prompt_attn_pregate. The indexer's scores and blocks of
+    // every token after the first kKeepAll are prompt_indexer_score and prompt_indexer_blocks.
+    struct PromptRows {
+        std::vector<float> pregate;
+        std::vector<float> score; // active_blocks(prompt) per token, 0 after its last full block
+        std::vector<float> blocks;
+    };
+    std::vector<PromptRows> prompt_rows(n_layers);
+    const std::uint32_t score_row = active_blocks(static_cast<std::uint32_t>(ref.prompt.size()));
+    // n tokens from position pos on, with score_row floats of score each.
+    struct TokenRows {
+        KeptBatch from;
+        std::size_t pos = 0;
+        std::size_t n = 1;
+        std::size_t score_row = 0;
+    };
+    const auto keep_rows = [&](PromptRows &to, const TokenRows &rows) {
+        std::copy_n(data(rows.from.pregate), rows.n * kAttnOut, std::back_inserter(to.pregate));
+        if (rows.pos < kKeepAll) {
+            return;
+        }
+        for (std::size_t t = 0; t < rows.n; ++t) {
+            const std::size_t n_blocks = (rows.pos + t + 1) / kIdxBlock;
+            std::copy_n(data(rows.from.score) + (t * rows.score_row), n_blocks,
+                        std::back_inserter(to.score));
+            to.score.resize(to.score.size() + score_row - n_blocks);
+        }
+        std::copy_n(static_cast<const std::uint32_t *>(rows.from.blocks->contents()),
+                    rows.n * kTopBlocks, std::back_inserter(to.blocks));
+    };
     const auto write_prompt = [&] {
         const auto n_tokens = static_cast<std::uint32_t>(ref.prompt.size());
         for (std::size_t i = 0; i < n_layers; ++i) {
@@ -470,10 +551,17 @@ int run_bringup(int argc, char **argv) {
                 qsa != nullptr && dump_layer_n[i]) {
                 dump_caches(dump, *qsa, n_tokens);
             }
-            if (engine.batch_pregate(i) != nullptr) {
-                dump.write(qwen4::layer_name("prompt_attn_pregate", static_cast<int>(i)),
-                           prompt_pregate[i].data(), {n_tokens, kAttnOut});
-            }
+            const PromptRows &rows = prompt_rows[i];
+            const auto write = [&](const char *name, const std::vector<float> &from,
+                                   std::int64_t row) {
+                if (!from.empty()) {
+                    dump.write(qwen4::layer_name(name, static_cast<int>(i)), from.data(),
+                               {static_cast<std::int64_t>(from.size()) / row, row});
+                }
+            };
+            write("prompt_attn_pregate", rows.pregate, kAttnOut);
+            write("prompt_indexer_score", rows.score, score_row);
+            write("prompt_indexer_blocks", rows.blocks, kTopBlocks);
         }
     };
 
@@ -489,9 +577,10 @@ int run_bringup(int argc, char **argv) {
         first += n;
         engine.read_batch(std::span(tokens).first(first), n, last);
         for (std::size_t i = 0; i < n_layers; ++i) {
-            if (engine.batch_pregate(i) != nullptr) {
-                std::copy_n(engine.batch_pregate(i), n * kAttnOut,
-                            std::back_inserter(prompt_pregate[i]));
+            if (const KeptBatch &kept = engine.kept_batch(i); kept.pregate != nullptr) {
+                keep_rows(
+                    prompt_rows[i],
+                    {.from = kept, .pos = first - n, .n = n, .score_row = engine.score_row()});
             }
         }
         top.resize(first);
@@ -571,9 +660,11 @@ int run_bringup(int argc, char **argv) {
             decode_gpu_ms += gpu_ms;
         }
         for (std::size_t i = 0; step < ref.prompt.size() && i < n_layers; ++i) {
-            if (engine.batch_pregate(i) != nullptr) {
-                std::copy_n(data(std::get<QsaLayer>(layers[i]).qb.pregate), kAttnOut,
-                            std::back_inserter(prompt_pregate[i]));
+            if (engine.kept_batch(i).pregate != nullptr) {
+                const QsaBuffers &b = std::get<QsaLayer>(layers[i]).qb;
+                keep_rows(prompt_rows[i],
+                          {.from = {.pregate = b.pregate, .score = b.score, .blocks = b.blocks},
+                           .pos = step});
             }
         }
         if (!opts->dump_generated || step + 1 >= ref.prompt.size()) {
@@ -599,7 +690,7 @@ int run_bringup(int argc, char **argv) {
     if (const Profile *profile = engine.profile()) {
         profile->print();
     }
-    return same ? 0 : 1;
+    return same || opts->follow ? 0 : 1;
 }
 
 } // namespace

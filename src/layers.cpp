@@ -128,7 +128,7 @@ DeltaNetBuffers deltanet_buffers(const NewFloats &floats) {
     };
 }
 
-QsaBuffers qsa_buffers(const NewFloats &floats) {
+QsaBuffers qsa_buffers(const NewFloats &floats, std::uint32_t n_cells) {
     QsaBuffers b{
         .q_full = floats(kQFull),
         .q = floats(kAttnOut),
@@ -141,9 +141,9 @@ QsaBuffers qsa_buffers(const NewFloats &floats) {
         .k_normed = floats(kKv),
         .k_rope = floats(kKv),
         .v = floats(kKv),
-        .k_cache = floats(kCells * kKv / 2), // two f16 per float
-        .v_cache = floats(kCells * kKv / 2),
-        .idx_cache = floats(kCells * kIdxDim),
+        .k_cache = floats(n_cells * kKv / 2), // two f16 per float
+        .v_cache = floats(n_cells * kKv / 2),
+        .idx_cache = floats(n_cells * kIdxDim),
         .idx_raw = floats(kIdxDim),
         .idx_mean = floats(kIdxDim),
         .idx_norm = floats(kIdxDim),
@@ -154,9 +154,10 @@ QsaBuffers qsa_buffers(const NewFloats &floats) {
         .idx_q_norm = floats(kIdxQuery),
         .idx_q_normed = floats(kIdxQuery),
         .idx_q = floats(kIdxQuery),
-        .score = floats(kIdxRows),
-        .mask = floats(kCells),
-        .attn_parts = floats(kQHeads * (kCells / kAttnChunk) * kAttnPart),
+        .score = floats(std::max(n_cells / kIdxBlock, kIdxRows)),
+        .mask = floats(kKeepAll),
+        .blocks = floats(kTopBlocks),
+        .attn_parts = floats(kQHeads * std::max(kKeepAll / kAttnChunk, top_parts(1)) * kAttnPart),
         .pregate = floats(kAttnOut),
         .gate_sig = floats(kAttnOut),
         .gated = floats(kAttnOut),
@@ -226,14 +227,14 @@ DeltaNetLayer make_deltanet_layer(const gguf::Model &f, int n, std::uint32_t n_e
     };
 }
 
-QsaLayer make_qsa_layer(const gguf::Model &f, int n, std::uint32_t n_experts,
+QsaLayer make_qsa_layer(const gguf::Model &f, int n, std::uint32_t n_experts, std::uint32_t n_cells,
                         const NewFloats &floats) {
     return QsaLayer{
         .n = n,
         .w = layer_weights(f, n),
         .b = layer_buffers(floats, n_experts),
         .qw = qsa_weights(f, n),
-        .qb = qsa_buffers(floats),
+        .qb = qsa_buffers(floats, n_cells),
     };
 }
 

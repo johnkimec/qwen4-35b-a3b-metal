@@ -206,12 +206,18 @@ void encode_head_norm(Encoder &enc, const Pipelines &p, const Weights &weights,
 // y = x turned to position pos, the first 64 numbers of each head of dim.
 void encode_rope(Encoder &enc, const Pipelines &p, MTL::Buffer *x, MTL::Buffer *y,
                  std::uint32_t n_heads, std::uint32_t dim, float freq_base, std::uint32_t pos) {
-    const RopeArgs args{n_heads * dim, dim, kRopeDims, freq_base, static_cast<float>(pos)};
-    enc.setComputePipelineState(p.rope);
+    const std::uint32_t n = n_heads * dim;
+    const RopeArgs args{n, dim, kRopeDims, freq_base, static_cast<float>(pos)};
+    const RopeBatchArgs rounded_args{n, dim, kRopeDims, freq_base, pos, 1};
+    enc.setComputePipelineState(pos < kKeepAll ? p.rope : p.rope_rounded);
     enc.setBuffer(x, 0, 0);
     enc.setBuffer(y, 0, 1);
-    enc.setBytes(&args, sizeof(args), 2);
-    dispatch_elementwise(enc, args.n);
+    if (pos < kKeepAll) {
+        enc.setBytes(&args, sizeof(args), 2);
+    } else {
+        enc.setBytes(&rounded_args, sizeof(rounded_args), 2);
+    }
+    dispatch_elementwise(enc, n);
 }
 
 } // namespace
@@ -226,9 +232,53 @@ void encode_store(Encoder &enc, const Pipelines &p, MTL::Buffer *x, MTL::Buffer 
     dispatch_elementwise(enc, n + n_zero);
 }
 
+void encode_top_attn(Encoder &enc, const Pipelines &p, const QsaBuffers &cache, const TopAttn &t) {
+    const std::uint32_t run = t.n_tokens == 1 ? 1 : kTopRunBatch;
+    const std::uint32_t n_parts = top_parts(run);
+    const std::uint32_t last_blocks = (t.pos + t.n_tokens) / kIdxBlock; // of the last token
+    const TopArgs score_args{t.pos, t.row, run, n_parts,
+                             1.0F / std::sqrt(static_cast<float>(kIdxDim))};
+    const float attn_scale = 1.0F / std::sqrt(static_cast<float>(kAttnDim));
+    const TopArgs attn_args{t.pos, t.row, run, n_parts, attn_scale};
+    const AttnArgs merge_args{kQHeads, kKvHeads, kAttnDim, n_parts * kAttnChunk, attn_scale};
+
+    enc.setComputePipelineState(p.indexer_scores);
+    enc.setBuffer(cache.idx_cache, 0, 0);
+    enc.setBuffer(t.idx_q, 0, 1);
+    enc.setBuffer(t.score, 0, 2);
+    enc.setBytes(&score_args, sizeof(score_args), 3);
+    enc.dispatchThreadgroups(
+        MTL::Size((last_blocks + kScoreChunk - 1) / kScoreChunk, t.n_tokens, 1),
+        MTL::Size(kSimdWidth, 1, 1));
+
+    enc.setComputePipelineState(p.top_blocks);
+    enc.setBuffer(t.score, 0, 0);
+    enc.setBuffer(t.blocks, 0, 1);
+    enc.setBytes(&score_args, sizeof(score_args), 2);
+    enc.dispatchThreadgroups(MTL::Size(t.n_tokens, 1, 1), MTL::Size(kTopThreads, 1, 1));
+
+    enc.setComputePipelineState(p.qsa_attn_top);
+    enc.setBuffer(t.q, 0, 0);
+    enc.setBuffer(cache.k_cache, 0, 1);
+    enc.setBuffer(cache.v_cache, 0, 2);
+    enc.setBuffer(t.blocks, 0, 3);
+    enc.setBuffer(t.parts, 0, 4);
+    enc.setBytes(&attn_args, sizeof(attn_args), 5);
+    enc.dispatchThreadgroups(MTL::Size(n_parts, NS::UInteger{t.n_tokens} * kKvHeads, 1),
+                             MTL::Size(kSimdWidth, 1, 1));
+
+    enc.setComputePipelineState(p.qsa_attn_merge);
+    enc.setBuffer(t.parts, 0, 0);
+    enc.setBuffer(t.pregate, 0, 1);
+    enc.setBytes(&merge_args, sizeof(merge_args), 2);
+    enc.dispatchThreadgroups(MTL::Size(NS::UInteger{t.n_tokens} * kQHeads, 1, 1),
+                             MTL::Size(kSimdWidth, 1, 1));
+}
+
 namespace {
 
-// The indexer (build_qsa_sel): which cache rows the attention reads, as b.mask. x is hc_mixed-N.
+// The indexer (build_qsa_sel): the block keys, the query and, up to kKeepAll tokens, which cache
+// rows the attention reads, as b.mask. x is hc_mixed-N.
 void encode_indexer(Encoder &enc, const Pipelines &p, const Weights &weights, const QsaWeights &w,
                     const QsaBuffers &b, MTL::Buffer *x, const QsaStep &t) {
     const auto [eps, freq_base, pos] = t;
@@ -278,6 +328,9 @@ void encode_indexer(Encoder &enc, const Pipelines &p, const Weights &weights, co
     encode_head_norm(enc, p, weights, *w.idx_q_norm, b.idx_q_raw, b.idx_q_norm, b.idx_q_normed,
                      kIdxHeads, kIdxDim, eps);
     encode_rope(enc, p, b.idx_q_normed, b.idx_q, kIdxHeads, kIdxDim, freq_base, pos);
+    if (pos >= kKeepAll) {
+        return; // encode_top_attn does the rest
+    }
 
     // indexer_k-N, the pooled keys, one row per block. Then indexer_score-N and indexer_sel-N,
     // which kq_mask_qsa-N repeats.
@@ -321,23 +374,36 @@ void encode_qsa(Encoder &enc, const Pipelines &p, const Weights &weights, const 
     // This token's row of the K/V cache, then attn_pregate-N over the rows the mask keeps.
     encode_store(enc, p, b.f16.k, b.k_cache, pos * kKv, kKv);
     encode_store(enc, p, b.f16.v, b.v_cache, pos * kKv, kKv);
-    const std::uint32_t n_cells = active_cells(pos + 1);
-    const AttnArgs attn_args{kQHeads, kKvHeads, kAttnDim, n_cells,
-                             1.0F / std::sqrt(static_cast<float>(kAttnDim))};
-    enc.setComputePipelineState(p.qsa_attn);
-    enc.setBuffer(b.f16.q, 0, 0);
-    enc.setBuffer(b.k_cache, 0, 1);
-    enc.setBuffer(b.v_cache, 0, 2);
-    enc.setBuffer(b.mask, 0, 3);
-    enc.setBuffer(b.attn_parts, 0, 4);
-    enc.setBytes(&attn_args, sizeof(attn_args), 5);
-    enc.dispatchThreadgroups(MTL::Size(n_cells / kAttnChunk / kSimdGroups, kQHeads, 1),
-                             MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
-    enc.setComputePipelineState(p.qsa_attn_merge);
-    enc.setBuffer(b.attn_parts, 0, 0);
-    enc.setBuffer(b.pregate, 0, 1);
-    enc.setBytes(&attn_args, sizeof(attn_args), 2);
-    enc.dispatchThreadgroups(MTL::Size(kQHeads, 1, 1), MTL::Size(kSimdWidth, 1, 1));
+    if (pos < kKeepAll) {
+        const std::uint32_t n_cells = active_cells(pos + 1);
+        const AttnArgs attn_args{kQHeads, kKvHeads, kAttnDim, n_cells,
+                                 1.0F / std::sqrt(static_cast<float>(kAttnDim))};
+        enc.setComputePipelineState(p.qsa_attn);
+        enc.setBuffer(b.f16.q, 0, 0);
+        enc.setBuffer(b.k_cache, 0, 1);
+        enc.setBuffer(b.v_cache, 0, 2);
+        enc.setBuffer(b.mask, 0, 3);
+        enc.setBuffer(b.attn_parts, 0, 4);
+        enc.setBytes(&attn_args, sizeof(attn_args), 5);
+        enc.dispatchThreadgroups(MTL::Size(n_cells / kAttnChunk / kSimdGroups, kQHeads, 1),
+                                 MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
+        enc.setComputePipelineState(p.qsa_attn_merge);
+        enc.setBuffer(b.attn_parts, 0, 0);
+        enc.setBuffer(b.pregate, 0, 1);
+        enc.setBytes(&attn_args, sizeof(attn_args), 2);
+        enc.dispatchThreadgroups(MTL::Size(kQHeads, 1, 1), MTL::Size(kSimdWidth, 1, 1));
+    } else {
+        encode_top_attn(enc, p, b,
+                        {.idx_q = b.f16.idx_q,
+                         .q = b.f16.q,
+                         .score = b.score,
+                         .blocks = b.blocks,
+                         .parts = b.attn_parts,
+                         .pregate = b.pregate,
+                         .row = 0,
+                         .pos = pos,
+                         .n_tokens = 1});
+    }
 
     // gate_sigmoid-N and attn_gated-N, then attn_output-N, back to the hidden size.
     enc.setComputePipelineState(p.attn_gate);

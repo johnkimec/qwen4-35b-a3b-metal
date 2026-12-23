@@ -30,7 +30,20 @@ constexpr std::uint32_t kExpertRows = 2; // rows of an expert per set, R in q4k_
 constexpr std::uint32_t kAttnChunk = 32; // cells per SIMD group in qsa_attn
 // Floats one of them leaves for qsa_attn_merge, a head's weighted sum of v, then its max and sum.
 constexpr std::uint32_t kAttnPart = kAttnDim + 4;
-constexpr std::uint32_t kBatchStep = 32; // tokens per matmul threadgroup
+// qsa_attn_top. A token reads kTopBlocks blocks and up to 3 cells after the last full one, in
+// chunks of 32 cells. A SIMD group takes this many chunks, one of them alone or 4 in a batch.
+// note(johnkimec): 1 so that a single token fills the GPU (130 SIMD groups), 4 so that a batch
+// leaves less for the merge (145 MB instead of 613 MB).
+constexpr std::uint32_t kTopChunks = (kTopBlocks * kIdxBlock / kAttnChunk) + 1; // 65
+constexpr std::uint32_t kTopRunBatch = 4;
+// Parts per query for qsa_attn_merge, which reads 8 at a time.
+constexpr std::uint32_t top_parts(std::uint32_t run) {
+    return round_up((kTopChunks + run - 1) / run, 8);
+}
+static_assert(top_parts(kTopRunBatch) <= kKeepAll / kAttnChunk);
+constexpr std::uint32_t kScoreChunk = 32;  // blocks per SIMD group in indexer_scores
+constexpr std::uint32_t kTopThreads = 256; // per token in top_blocks
+constexpr std::uint32_t kBatchStep = 32;   // tokens per matmul threadgroup
 static_assert(kBatch % kBatchStep == 0);
 constexpr std::uint32_t kMaxTile = 32; // most choices of one expert in a tile, see q4k_matvec.metal
 constexpr std::uint32_t kPickBlock = 1024; // logits per block in block_top_two
@@ -196,6 +209,15 @@ struct AttnArgs {
     std::uint32_t n_kv_heads;
     std::uint32_t head_dim;
     std::uint32_t n_cells;
+    float scale;
+};
+
+// Same layout as TopArgs in qsa.metal.
+struct TopArgs {
+    std::uint32_t pos;
+    std::uint32_t row;
+    std::uint32_t run;
+    std::uint32_t n_parts;
     float scale;
 };
 

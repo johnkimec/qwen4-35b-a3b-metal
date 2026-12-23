@@ -6,7 +6,8 @@
 
 namespace qwen4 {
 
-BatchBuffers batch_buffers(const NewFloats &floats, std::uint32_t n_experts) {
+BatchBuffers batch_buffers(const NewFloats &floats, std::uint32_t n_experts,
+                           std::uint32_t n_cells) {
     const auto batch = [&](std::uint32_t n) { return floats(kBatch * n); };
     constexpr std::uint32_t kBlocks = kBatch / kIdxBlock;
     return BatchBuffers{
@@ -38,7 +39,13 @@ BatchBuffers batch_buffers(const NewFloats &floats, std::uint32_t n_experts) {
         .idx_raw = batch(kIdxDim),
         .idx_pool = floats(kBlocks * kIdxDim),
         .idx_rope = floats(kBlocks * kIdxDim),
-        .attn_parts = batch(kQHeads * (kCells / kAttnChunk) * kAttnPart),
+        .idx_q = batch(kIdxQuery),
+        .idx_q_rope = batch(kIdxQuery),
+        // Never read in an engine that keeps every block.
+        .score = n_cells > kKeepAll ? batch(n_cells / kIdxBlock) : floats(1),
+        .blocks = n_cells > kKeepAll ? batch(kTopBlocks) : floats(1),
+        .score_row = n_cells / kIdxBlock,
+        .attn_parts = batch(kQHeads * (kKeepAll / kAttnChunk) * kAttnPart),
         .pregate = batch(kAttnOut),
         .gate_sig = batch(kAttnOut),
         .gated = batch(kAttnOut),
@@ -93,9 +100,8 @@ class BatchEncoder {
         dispatch_elementwise(enc_, n_ * kEmbd);
     }
 
-    // One layer, from b.streams to b.streams. A QSA layer copies every token's attn_pregate to
-    // pregate_copy if there is one.
-    void layer(const Layer &layer, MTL::Buffer *pregate_copy = nullptr) {
+    // One layer, from b.streams to b.streams.
+    void layer(const Layer &layer, const KeptBatch &kept = {}) {
         if (const auto *deltanet = std::get_if<DeltaNetLayer>(&layer)) {
             attn_blend(deltanet->w);
             deltanet_block(deltanet->dw, deltanet->db);
@@ -105,12 +111,12 @@ class BatchEncoder {
         const auto &qsa = std::get<QsaLayer>(layer);
         attn_blend(qsa.w);
         qsa_keys(qsa.qw, qsa.qb);
-        qsa_attention(qsa.qw, qsa.qb);
-        if (pregate_copy != nullptr) {
+        qsa_attention(qsa.qw, qsa.qb, kept);
+        if (kept.pregate != nullptr) {
             const EltArgs args{n_ * kAttnOut, 1.0F};
             enc_.setComputePipelineState(p_.scale);
             enc_.setBuffer(b_.pregate, 0, 0);
-            enc_.setBuffer(pregate_copy, 0, 1);
+            enc_.setBuffer(kept.pregate, 0, 1);
             enc_.setBytes(&args, sizeof(args), 2);
             dispatch_elementwise(enc_, args.n);
         }
@@ -274,7 +280,7 @@ class BatchEncoder {
     void rope(MTL::Buffer *x, MTL::Buffer *y, std::uint32_t n, std::uint32_t dim,
               const RopeRows &rows) {
         const RopeBatchArgs args{n, dim, kRopeDims, t_.freq_base, t_.pos, rows.pos_step};
-        enc_.setComputePipelineState(p_.rope_batch);
+        enc_.setComputePipelineState(t_.pos < kKeepAll ? p_.rope_batch : p_.rope_rounded);
         enc_.setBuffer(x, 0, 0);
         enc_.setBuffer(y, 0, 1);
         enc_.setBytes(&args, sizeof(args), 2);
@@ -439,7 +445,7 @@ class BatchEncoder {
     }
 
     // The second half, from b.mixed and the caches to b.block_out.
-    void qsa_attention(const QsaWeights &w, const QsaBuffers &cache) {
+    void qsa_attention(const QsaWeights &w, const QsaBuffers &cache, const KeptBatch &kept = {}) {
         enc_.group("attention");
         matmul(*w.q, b_.mixed, b_.q_full);
         const SplitArgs split_args{n_ * kQHeads, kAttnDim};
@@ -452,6 +458,23 @@ class BatchEncoder {
         norm_mul(*w.q_norm, b_.q, b_.q, {.per_row = kQHeads, .dim = kAttnDim}, n_);
         rope(b_.q, b_.q_rope, kAttnOut, kAttnDim, {.n = n_, .pos_step = 1});
 
+        if (t_.pos + n_ <= kKeepAll) {
+            attn_all(cache);
+        } else {
+            attn_top(w, cache, kept);
+        }
+
+        enc_.setComputePipelineState(p_.attn_gate);
+        enc_.setBuffer(b_.pregate, 0, 0);
+        enc_.setBuffer(b_.q_gate, 0, 1);
+        enc_.setBuffer(b_.gate_sig, 0, 2);
+        enc_.setBuffer(b_.gated, 0, 3);
+        dispatch_elementwise(enc_, n_ * kAttnOut);
+        matmul(*w.out, b_.gated, b_.block_out);
+    }
+
+    // attn_pregate where every block is kept.
+    void attn_all(const QsaBuffers &cache) {
         const std::uint32_t n_cells = active_cells(t_.pos + n_);
         const AttnArgs attn_args{kQHeads, kKvHeads, kAttnDim, n_cells,
                                  1.0F / std::sqrt(static_cast<float>(kAttnDim))};
@@ -472,14 +495,23 @@ class BatchEncoder {
         enc_.setBytes(&attn_args, sizeof(attn_args), 2);
         enc_.dispatchThreadgroups(MTL::Size(NS::UInteger{n_} * kQHeads, 1, 1),
                                   MTL::Size(kSimdWidth, 1, 1));
+    }
 
-        enc_.setComputePipelineState(p_.attn_gate);
-        enc_.setBuffer(b_.pregate, 0, 0);
-        enc_.setBuffer(b_.q_gate, 0, 1);
-        enc_.setBuffer(b_.gate_sig, 0, 2);
-        enc_.setBuffer(b_.gated, 0, 3);
-        dispatch_elementwise(enc_, n_ * kAttnOut);
-        matmul(*w.out, b_.gated, b_.block_out);
+    // attn_pregate over each token's best blocks.
+    void attn_top(const QsaWeights &w, const QsaBuffers &cache, const KeptBatch &kept) {
+        matmul(*w.idx_q, b_.mixed, b_.idx_q);
+        norm_mul(*w.idx_q_norm, b_.idx_q, b_.idx_q, {.per_row = kIdxHeads, .dim = kIdxDim}, n_);
+        rope(b_.idx_q, b_.idx_q_rope, kIdxQuery, kIdxDim, {.n = n_, .pos_step = 1});
+        encode_top_attn(enc_, p_, cache,
+                        {.idx_q = b_.idx_q_rope,
+                         .q = b_.q_rope,
+                         .score = kept.score != nullptr ? kept.score : b_.score,
+                         .blocks = kept.blocks != nullptr ? kept.blocks : b_.blocks,
+                         .parts = b_.attn_parts,
+                         .pregate = b_.pregate,
+                         .row = b_.score_row,
+                         .pos = t_.pos,
+                         .n_tokens = n_});
     }
 
     void swiglu(MTL::Buffer *gate, MTL::Buffer *up, MTL::Buffer *y, std::uint32_t n) {
@@ -588,7 +620,7 @@ class BatchEncoder {
 std::uint32_t encode_batch(Encoder &enc, const Pipelines &p, const Weights &weights,
                            const BatchBuffers &b, const QsaStep &first, std::uint32_t n_tokens,
                            const gguf::Tensor &embd, std::span<const Layer> layers, const Ple &ple,
-                           std::span<MTL::Buffer *const> pregate_copy, bool output) {
+                           std::span<const KeptBatch> kept, bool output) {
     BatchEncoder batch(enc, p, weights, b, first, n_tokens);
     batch.embed(embd);
     for (std::size_t i = 0; i < layers.size(); ++i) {
@@ -596,7 +628,7 @@ std::uint32_t encode_batch(Encoder &enc, const Pipelines &p, const Weights &weig
             batch.ple(ple);
         }
         if (i + 1 < layers.size()) {
-            batch.layer(layers[i], pregate_copy[i]);
+            batch.layer(layers[i], kept[i]);
         } else {
             batch.last_layer(layers[i], output);
         }

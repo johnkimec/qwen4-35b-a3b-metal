@@ -1,10 +1,11 @@
 // generate: continues a text and prints it as it is generated.
 //
-//   build/release/bin/generate model.gguf "The capital of France is" [-n 100]
+//   build/release/bin/generate model.gguf "The capital of France is" [-n 100] [--length 8192]
 //   build/release/bin/generate model.gguf - < prompt.txt
 //
 // The text goes to the model as it is, without a chat format. Special tokens in it count as such.
-// The answer goes to stdout, everything else to stderr.
+// The answer goes to stdout, everything else to stderr. --length is the most tokens the text and
+// the answer can have together.
 
 #include "generate.h"
 #include "config.h"
@@ -33,7 +34,8 @@ using namespace qwen4;
 struct Options {
     std::string model;
     std::string prompt;
-    std::size_t max_new = kMaxTokens;
+    std::uint32_t max_new = kMaxLength;
+    std::uint32_t length = kDefaultLength;
 };
 
 // nullopt if the arguments are wrong.
@@ -42,13 +44,14 @@ std::optional<Options> parse_options(std::span<char *const> args) {
     std::vector<std::string> texts;
     for (std::size_t i = 1; i < args.size(); ++i) {
         const std::string_view a = args[i];
-        if (a != "-n") {
+        if (a != "-n" && a != "--length") {
             texts.emplace_back(a);
             continue;
         }
+        std::uint32_t &to = a == "-n" ? o.max_new : o.length;
         const std::string_view n = i + 1 < args.size() ? args[++i] : "";
-        const auto [end, err] = std::from_chars(n.data(), n.data() + n.size(), o.max_new);
-        if (err != std::errc{} || end != n.data() + n.size() || o.max_new == 0) {
+        const auto [end, err] = std::from_chars(n.data(), n.data() + n.size(), to);
+        if (err != std::errc{} || end != n.data() + n.size() || to == 0) {
             return std::nullopt;
         }
     }
@@ -71,23 +74,27 @@ void print(std::string_view text) {
 int run(std::span<char *const> args) {
     const std::optional<Options> opts = parse_options(args);
     if (!opts) {
-        std::fprintf(stderr, "usage: generate model.gguf \"text\" [-n tokens], or - for stdin\n");
+        std::fprintf(stderr,
+                     "usage: generate model.gguf \"text\" [-n tokens] [--length tokens], or - for"
+                     " stdin\n");
         return 2;
     }
     const gguf::Model f = gguf::Model::open(opts->model);
     const Tokenizer tokenizer(f.meta());
     const std::vector<std::uint32_t> prompt = tokenizer.encode(opts->prompt, Specials::Parse);
-    if (prompt.empty() || prompt.size() >= kMaxTokens) {
-        std::fprintf(stderr, "the text is %zu tokens long, it can have 1 to %zu\n", prompt.size(),
-                     kMaxTokens - 1);
+    if (prompt.empty() || prompt.size() >= opts->length) {
+        std::fprintf(stderr, "the text is %zu tokens long, it can have 1 to %u\n", prompt.size(),
+                     opts->length - 1);
         return 1;
     }
-    Engine engine(f, read_config(f.meta()), {});
+    EngineOptions engine_options;
+    engine_options.max_tokens = opts->length;
+    Engine engine(f, read_config(f.meta()), engine_options);
 
     Utf8Stream stream;
     const Generated answer =
         generate(engine, tokenizer, prompt,
-                 {.max_tokens = prompt.size() + std::min(opts->max_new, kMaxTokens - prompt.size()),
+                 {.max_tokens = prompt.size() + opts->max_new,
                   .on_token = [&](std::uint32_t id) { print(stream.push(tokenizer.piece(id))); }});
     print(stream.finish() + "\n");
     const std::size_t n = answer.tokens.size();

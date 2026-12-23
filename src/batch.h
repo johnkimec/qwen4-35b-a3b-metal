@@ -44,6 +44,11 @@ struct BatchBuffers {
     MTL::Buffer *idx_raw;
     MTL::Buffer *idx_pool;
     MTL::Buffer *idx_rope;
+    MTL::Buffer *idx_q;      // after its norm, then turned
+    MTL::Buffer *idx_q_rope; // indexer_q
+    MTL::Buffer *score;      // indexer_score, score_row floats per token
+    MTL::Buffer *blocks;     // uint32, kTopBlocks per token
+    std::uint32_t score_row; // blocks the caches have room for
     MTL::Buffer *attn_parts;
     MTL::Buffer *pregate;
     MTL::Buffer *gate_sig;
@@ -77,15 +82,23 @@ struct BatchBuffers {
     MTL::Buffer *ple_streams; // the streams with PLE added
 };
 
-BatchBuffers batch_buffers(const NewFloats &floats, std::uint32_t n_experts);
+// For an engine with caches for n_cells tokens.
+BatchBuffers batch_buffers(const NewFloats &floats, std::uint32_t n_experts, std::uint32_t n_cells);
+
+// Copies of what a QSA layer computes for every token of a batch, for a dump. nullptr if not kept.
+struct KeptBatch {
+    MTL::Buffer *pregate = nullptr; // attn_pregate
+    MTL::Buffer *score = nullptr;   // these two only after kKeepAll tokens
+    MTL::Buffer *blocks = nullptr;
+};
 
 // Records the whole model but the LM head for the n_tokens tokens in b.tokens and b.ple_rows, the
 // first at first.pos. If output is set, the last token's streams are then at the returned row of
 // b.streams. If not, the last layer only moves its caches on.
-// pregate_copy has a buffer or nullptr per layer, for attn_pregate of every token of a QSA layer.
+// kept has an entry per layer.
 std::uint32_t encode_batch(Encoder &enc, const Pipelines &p, const Weights &weights,
                            const BatchBuffers &b, const QsaStep &first, std::uint32_t n_tokens,
                            const gguf::Tensor &embd, std::span<const Layer> layers, const Ple &ple,
-                           std::span<MTL::Buffer *const> pregate_copy, bool output);
+                           std::span<const KeptBatch> kept, bool output);
 
 } // namespace qwen4

@@ -1,13 +1,14 @@
 // chat: a conversation with the model in the terminal.
 //
 //   build/release/bin/chat model.gguf [--system "You are ..."] [--no-think] [--drop-thinking]
-//                          [--temp 0] [--top-k 20] [--top-p 0.95] [--seed 1]
+//                          [--temp 0] [--top-k 20] [--top-p 0.95] [--seed 1] [--length 16384]
 //
 // The temperature, top-k and top-p are the ones the GGUF recommends if not given, and the seed is a
 // new one each time. At temperature 0 every token is the most likely one. A line is a message, and
 // one that ends with \ goes on in the next line. A paste of several lines is part of one message.
 // With --drop-thinking the model does not see again what it thought before its earlier answers,
-// which makes room in a long conversation. Ctrl-C stops an answer, and what is there of it stays in
+// which makes room in a long conversation. --length is the most tokens a conversation can have, up
+// to 32768. Ctrl-C stops an answer, and what is there of it stays in
 // the conversation. /help lists the commands. Input can also come from a pipe, one message per
 // line.
 
@@ -51,7 +52,7 @@ using namespace qwen4;
 constexpr const char *kUsage =
     "usage: chat model.gguf [--system \"text\"] [--no-think] [--drop-thinking]\n"
     "            [--temp 0 or more] [--top-k tokens, 0 for all] [--top-p 0 to 1]\n"
-    "            [--seed number]\n";
+    "            [--seed number] [--length tokens, 16384 if not given]\n";
 constexpr const char *kHelp =
     "/new    start over\n"
     "/think  turn thinking on or off\n"
@@ -68,6 +69,7 @@ struct Options {
     std::optional<std::uint32_t> top_k;
     std::optional<float> top_p;
     std::optional<std::uint32_t> seed;
+    std::optional<std::uint32_t> length;
 };
 
 // False if s is not all one number.
@@ -110,6 +112,8 @@ std::optional<Options> parse_options(std::span<char *const> args) {
             ok = read(value, o.top_p) && o.top_p.value_or(0) > 0 && o.top_p.value_or(0) <= 1;
         } else if (a == "--seed") {
             ok = read(value, o.seed);
+        } else if (a == "--length") {
+            ok = read(value, o.length);
         } else {
             ok = false;
         }
@@ -354,11 +358,12 @@ class Printer {
 };
 
 void answer(Chat &chat, std::string message, bool terminal) {
+    const std::uint32_t length = chat.max_tokens();
     const std::size_t needed = chat.prompt(message).size();
-    if (needed >= kMaxTokens) {
+    if (needed >= length) {
         std::printf("[Not sent. With this message the conversation has %zu tokens, and the limit "
-                    "is %zu with the answer. Shorten it, or start over with /new]\n",
-                    needed, kMaxTokens);
+                    "is %u with the answer. Shorten it, or start over with /new]\n",
+                    needed, length);
         return;
     }
     Printer printer(terminal);
@@ -369,7 +374,7 @@ void answer(Chat &chat, std::string message, bool terminal) {
     printer.end();
 
     const std::size_t n = reply.generated.tokens.size();
-    std::printf("[%zu of %zu tokens used", reply.prompt_tokens + n, kMaxTokens);
+    std::printf("[%zu of %u tokens used", reply.prompt_tokens + n, length);
     if (n > 1) {
         std::printf(", %.1f tok/s", static_cast<double>(n - 1) * 1e3 / reply.generated.decode_ms);
     }
@@ -447,6 +452,7 @@ int run(std::span<char *const> args) {
     }
     EngineOptions engine_options;
     engine_options.picks = !sampled;
+    engine_options.max_tokens = opts->length.value_or(kDefaultLength);
     Engine engine(f, read_config(f.meta()), engine_options);
     const std::chrono::duration<double> load_s = std::chrono::steady_clock::now() - start;
 

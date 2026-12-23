@@ -31,13 +31,14 @@ namespace qwen4 {
 Top2 top_two(std::span<const float> logits);
 
 struct EngineOptions {
-    bool batch = true;           // buffers for read_batch
+    std::uint32_t max_tokens = kDefaultLength; // the longest text, up to kMaxLength
+    bool batch = true;                         // buffers for read_batch
     bool picks = true;           // every step also picks the next token on the GPU, for next_pick
     bool ref_f16_inputs = false; // QSA layers round buffers of their own, which the caller fills
     bool profile = false;
     bool profile_kernels = false;
-    // Layers whose attn_pregate of a whole batch is kept, for a dump. Empty for none.
-    std::vector<bool> keep_pregate;
+    // Layers that keep what KeptBatch lists, for a dump. Empty for none.
+    std::vector<bool> keep_batch;
 };
 
 // What the GPU needs to pick the next token itself, and what it picked.
@@ -53,14 +54,15 @@ struct Picker {
 class Engine {
   public:
     // Compiles the kernels, maps the weights and allocates everything. f must outlive the engine.
-    // Throws std::runtime_error if the model does not fit or the GPU refuses.
+    // Throws std::runtime_error if the model does not fit or the GPU refuses, and
+    // std::invalid_argument if max_tokens is 0 or above kMaxLength.
     Engine(const gguf::Model &f, const Config &config, const EngineOptions &opts);
     ~Engine();
     Engine(const Engine &) = delete;
     Engine &operator=(const Engine &) = delete;
 
-    // Back to the start, ready for another text. Zeroes all that is kept from token to token, 113
-    // MB in the real model.
+    // Back to the start, ready for another text. Zeroes all that is kept from token to token, in
+    // the real model 63 MB of states and 25.6 KB in the caches per token read.
     void reset();
 
     // Reads the last n tokens of seen in one batch of up to kBatch. The first must be at a multiple
@@ -85,6 +87,7 @@ class Engine {
     void stop_picks();
 
     [[nodiscard]] std::span<const float> logits() const { return {data(logits_), vocab_}; }
+    [[nodiscard]] std::uint32_t max_tokens() const { return max_tokens_; }
     [[nodiscard]] double map_ms() const { return map_ms_; } // time spent mapping the weights
 
     // For the dumps and the profile.
@@ -94,10 +97,9 @@ class Engine {
     [[nodiscard]] const float *x() const { return data(x_); }
     [[nodiscard]] const float *streams() const { return data(streams_); } // hc_init
     [[nodiscard]] const float *last_streams() const { return data(last_streams_); }
-    // attn_pregate of the last batch, one row per token. nullptr if layer i does not keep it.
-    [[nodiscard]] const float *batch_pregate(std::size_t i) const {
-        return pregate_copy_[i] != nullptr ? data(pregate_copy_[i]) : nullptr;
-    }
+    // Of the last batch, one row per token. All nullptr if layer i does not keep them.
+    [[nodiscard]] const KeptBatch &kept_batch(std::size_t i) const { return kept_[i]; }
+    [[nodiscard]] std::uint32_t score_row() const { return batch_ ? batch_->score_row : 0; }
     [[nodiscard]] Profile *profile() { return profile_ ? &*profile_ : nullptr; }
 
   private:
@@ -106,10 +108,16 @@ class Engine {
     MTL::Buffer *new_floats(std::uint32_t n);
     std::vector<Layer> make_layers(const gguf::Model &f, bool ref_f16_inputs);
 
-    void record();
-    void encode_qsa_layer(std::size_t i, std::uint32_t pos);
+    // Every step's dispatches, recorded once and rewritten for each position.
+    struct Plan {
+        Encoder enc;
+        std::vector<std::size_t> layer_first; // each layer's first dispatch
+        std::size_t pick_first = 0;
+    };
+    void record(Plan &plan, std::uint32_t pos);
+    void encode_qsa_layer(Encoder &enc, std::size_t i, std::uint32_t pos);
     void encode_head(Encoder &enc, MTL::Buffer *in);
-    void encode_pick(std::uint32_t pos);
+    void encode_pick(Encoder &enc, std::uint32_t pos);
     MTL::CommandBuffer *encode_step(std::size_t pos);
     void set_inputs(std::span<const std::uint32_t> seen);
     void drop_steps();
@@ -119,6 +127,7 @@ class Engine {
     // while the engine is built.
     NS::AutoreleasePool *pool_;
     Config config_;
+    std::uint32_t max_tokens_;
     const gguf::Tensor &embd_;
     std::uint64_t vocab_;
     // The final 4 -> 1 mix and the LM head.
@@ -146,21 +155,20 @@ class Engine {
     MTL::Buffer *logits_;
     Picker pick_;
     std::optional<BatchBuffers> batch_;
-    std::vector<MTL::Buffer *> pregate_copy_; // per layer, nullptr if not kept
+    std::vector<KeptBatch> kept_; // per layer
     MTL::ResidencySet *resident_ = nullptr;
     double map_ms_ = 0;
 
-    // Every step's dispatches, recorded once for position 0.
-    Encoder plan_;
-    std::vector<std::size_t> layer_first_; // each layer's first dispatch
+    Plan plan_;     // up to kKeepAll tokens
+    Plan top_plan_; // after that, where the indexer picks blocks. empty if max_tokens is not above
     std::vector<LayerLinks> layer_links_;
     MTL::Buffer *last_streams_ = nullptr; // the last layer's output
-    std::size_t pick_first_ = 0;
     bool picks_;
 
     MTL::CommandBuffer *next_ = nullptr;    // the next step, encoded by step()
     MTL::CommandBuffer *running_ = nullptr; // the step next_pick waits for
     std::size_t running_pos_ = 0;
+    std::size_t used_rows_ = 0; // the first rows of the caches, the others are still 0
 };
 
 } // namespace qwen4

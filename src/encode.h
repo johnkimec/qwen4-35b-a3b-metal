@@ -95,6 +95,11 @@ struct Pipelines {
     MTL::ComputePipelineState *qsa_attn;
     MTL::ComputePipelineState *qsa_attn_merge;
     MTL::ComputePipelineState *attn_gate;
+    // After kKeepAll tokens, one token or a batch.
+    MTL::ComputePipelineState *rope_rounded;
+    MTL::ComputePipelineState *indexer_scores;
+    MTL::ComputePipelineState *top_blocks;
+    MTL::ComputePipelineState *qsa_attn_top;
     MTL::ComputePipelineState *matvec_r8;
     MTL::ComputePipelineState *block_top_two;
     MTL::ComputePipelineState *pick_next;
@@ -153,6 +158,22 @@ struct LayerLinks {
 // Writes n floats of x, then n_zero zeros, into an f16 cache, starting at its number first.
 void encode_store(Encoder &enc, const Pipelines &p, MTL::Buffer *x, MTL::Buffer *cache,
                   std::uint32_t first, std::uint32_t n, std::uint32_t n_zero = 0);
+
+// The attention of n_tokens tokens after the first kKeepAll, which read the kTopBlocks best blocks.
+struct TopAttn {
+    MTL::Buffer *idx_q;  // indexer_q, 512 floats per token
+    MTL::Buffer *q;      // Qcur, 4096 floats per token
+    MTL::Buffer *score;  // row floats per token
+    MTL::Buffer *blocks; // uint32, kTopBlocks per token
+    MTL::Buffer *parts;
+    MTL::Buffer *pregate;
+    std::uint32_t row;
+    std::uint32_t pos; // the first token's position
+    std::uint32_t n_tokens;
+};
+
+// From the queries and the caches to attn_pregate.
+void encode_top_attn(Encoder &enc, const Pipelines &p, const QsaBuffers &cache, const TopAttn &t);
 
 // What a QSA block needs to know besides its buffers.
 struct QsaStep {
