@@ -1,4 +1,4 @@
-# Builds dump_llama and dump_tokens against the same llama.cpp checkout the baseline used.
+# Builds dump_llama, dump_tokens and dump_chat against the same llama.cpp checkout the baseline used.
 # cmake -S reference/dump_llama -B build/dump_llama -DCMAKE_BUILD_TYPE=Release
 #   (CC=clang CXX=clang++ because the shell sets CXX=g++-15)
 cmake_minimum_required(VERSION 3.21)
@@ -6,8 +6,8 @@ project(dump_llama CXX C)
 
 set(LLAMA_CPP_DIR "$ENV{HOME}/Projects/llama.cpp" CACHE PATH "llama.cpp checkout")
 
-# note(johnkimec): only libllama + ggml. no tools, tests, server, common.
-set(LLAMA_BUILD_COMMON   OFF CACHE BOOL "" FORCE)
+# note(johnkimec): libllama + ggml, and common for its chat templates. no tools, tests, server.
+set(LLAMA_BUILD_COMMON   ON  CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TOOLS    OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -21,3 +21,7 @@ foreach(tool dump_llama dump_tokens)
   target_link_libraries(${tool} PRIVATE llama ggml)
   target_compile_features(${tool} PRIVATE cxx_std_17)
 endforeach()
+
+add_executable(dump_chat dump_chat.cpp)
+target_link_libraries(dump_chat PRIVATE llama-common llama ggml)
+target_compile_features(dump_chat PRIVATE cxx_std_17)

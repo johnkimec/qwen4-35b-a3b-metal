@@ -4,7 +4,8 @@ PYTHON_DIRS := src tests background
 
 .PHONY: check format-check lint typecheck build format lint-fix \
 	format-check-python format-check-cpp lint-python lint-cpp release clean hf-check tiny-check \
-	router-check real-check long-check batch-check token-check
+	router-check real-check long-check batch-check token-check \
+	chat-format-check
 
 check: format-check lint typecheck
 
@@ -101,6 +102,13 @@ token-check: release
 	CC=clang CXX=clang++ cmake -S reference/dump_llama -B build/dump_llama -DCMAKE_BUILD_TYPE=Release
 	cmake --build build/dump_llama --target dump_tokens -j
 	$(UV) python tests/tokenizer.py $(TINY) build/release/bin/tokenizer $(DUMP_TOKENS)
+
+# The formatted conversations against llama.cpp's own templates, id for id. No reference needed.
+DUMP_CHAT := build/dump_llama/dump_chat
+chat-format-check: release
+	CC=clang CXX=clang++ cmake -S reference/dump_llama -B build/dump_llama -DCMAKE_BUILD_TYPE=Release
+	cmake --build build/dump_llama --target dump_chat -j
+	$(UV) python tests/chat_format.py $(TINY) build/release/bin/chat_format $(DUMP_CHAT)
 
 REAL := models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
 PROMPTS := prose code korean
