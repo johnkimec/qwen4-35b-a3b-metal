@@ -19,7 +19,8 @@ import numpy as np
 
 Array = np.ndarray
 TEMPERATURES = [0.2, 0.7, 1.0, 1.5]
-TOP_P = [0.3, 0.8, 0.95, 1.0]
+# Top-k (0 for all tokens) with top-p. llama.cpp sorts in another way above 128.
+CUTS = [(0, 0.3), (0, 0.8), (0, 0.95), (0, 1.0), (1, 0.95), (20, 0.95), (20, 1.0), (128, 0.95)]
 
 
 def real_logits(refs: Path) -> list[tuple[str, Array]]:
@@ -50,15 +51,15 @@ def main() -> None:
     args = ap.parse_args()
 
     groups = real_logits(args.refs) + made_up_logits()
-    settings = list(product(TEMPERATURES, TOP_P))
-    draws = 60
+    settings = list(product(TEMPERATURES, CUTS))
+    draws = 40
     blob, names = [], []
     for g, (name, logits) in enumerate(groups):
         blob += [struct.pack("<I", logits.size), logits.astype("<f4").tobytes()]
         blob.append(struct.pack("<I", len(settings)))
-        for s, (temp, top_p) in enumerate(settings):
-            blob.append(struct.pack("<ffII", temp, top_p, 1000 * g + s, draws))
-            names.append((name, temp, top_p))
+        for s, (temp, (top_k, top_p)) in enumerate(settings):
+            blob.append(struct.pack("<fIfII", temp, top_k, top_p, 1000 * g + s, draws))
+            names.append((name, temp, top_k, top_p))
 
     with tempfile.TemporaryDirectory() as tmp:
         cases = Path(tmp) / "cases.bin"
@@ -76,14 +77,16 @@ def main() -> None:
     if not len(ours) == len(theirs) == len(names):
         sys.exit("sampler-check FAILED: a line is missing")
     totals: dict[str, list[int]] = {}
-    for (name, temp, top_p), a, b in zip(names, ours, theirs, strict=True):
+    for (name, temp, top_k, top_p), a, b in zip(names, ours, theirs, strict=True):
         differ = sum(x != y for x, y in zip(a, b, strict=True))
         total = totals.setdefault(name, [0, 0, 0])
         total[0] += len(a)
         total[1] += differ
         total[2] += len(set(a))
         if differ:
-            print(f"DIFFERS {name}, temperature {temp}, top-p {top_p}, {differ} of {len(a)}")
+            print(
+                f"DIFFERS {name}, temperature {temp}, top-k {top_k}, top-p {top_p}, {differ} of {len(a)}"
+            )
     for name, (n, differ, distinct) in totals.items():
         print(f"{name:16} {n:6} tokens drawn, {differ} differ, {distinct} different ones")
     if any(t[1] for t in totals.values()):

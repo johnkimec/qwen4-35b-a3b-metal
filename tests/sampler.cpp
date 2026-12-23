@@ -37,10 +37,12 @@ void run(std::span<char *const> args) {
         const auto n_settings = read<std::uint32_t>(in);
         for (std::uint32_t s = 0; s < n_settings; ++s) {
             const auto temperature = read<float>(in);
+            const auto top_k = read<std::uint32_t>(in);
             const auto top_p = read<float>(in);
             const auto seed = read<std::uint32_t>(in);
             const auto draws = read<std::uint32_t>(in);
-            qwen4::Sampler sampler({.temperature = temperature, .top_p = top_p, .seed = seed});
+            qwen4::Sampler sampler(
+                {.temperature = temperature, .top_k = top_k, .top_p = top_p, .seed = seed});
             const auto start = std::chrono::steady_clock::now();
             for (std::uint32_t i = 0; i < draws; ++i) {
                 out << (i > 0 ? " " : "") << sampler.pick(logits);

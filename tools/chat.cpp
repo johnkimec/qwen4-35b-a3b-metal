@@ -1,13 +1,13 @@
 // chat: a conversation with the model in the terminal.
 //
 //   build/release/bin/chat model.gguf [--system "You are ..."] [--no-think]
-//                          [--temp 0] [--top-p 0.95] [--seed 1]
+//                          [--temp 0] [--top-k 20] [--top-p 0.95] [--seed 1]
 //
-// The temperature and top-p are the ones the GGUF recommends if not given, and the seed is a new
-// one each time. At temperature 0 every token is the most likely one. A line is a message, and one
-// that ends with \ goes on in the next line. Ctrl-C stops an answer, and what is there of it stays
-// in the conversation. /help lists the commands. Input can also come from a pipe, one message per
-// line.
+// The temperature, top-k and top-p are the ones the GGUF recommends if not given, and the seed is a
+// new one each time. At temperature 0 every token is the most likely one. A line is a message, and
+// one that ends with \ goes on in the next line. Ctrl-C stops an answer, and what is there of it
+// stays in the conversation. /help lists the commands. Input can also come from a pipe, one message
+// per line.
 
 #include "chat.h"
 #include "chat_format.h"
@@ -45,8 +45,10 @@ namespace {
 
 using namespace qwen4;
 
-constexpr const char *kUsage = "usage: chat model.gguf [--system \"text\"] [--no-think]\n"
-                               "            [--temp 0 or more] [--top-p 0 to 1] [--seed number]\n";
+constexpr const char *kUsage =
+    "usage: chat model.gguf [--system \"text\"] [--no-think]\n"
+    "            [--temp 0 or more] [--top-k tokens, 0 for all] [--top-p 0 to 1]\n"
+    "            [--seed number]\n";
 constexpr const char *kHelp = "/new    start over\n"
                               "/think  turn thinking on or off\n"
                               "/quit   leave, as Ctrl-D does\n"
@@ -58,6 +60,7 @@ struct Options {
     std::string system;
     bool thinking = true;
     std::optional<float> temperature;
+    std::optional<std::uint32_t> top_k;
     std::optional<float> top_p;
     std::optional<std::uint32_t> seed;
 };
@@ -92,6 +95,8 @@ std::optional<Options> parse_options(std::span<char *const> args) {
             o.system = value;
         } else if (a == "--temp") {
             ok = read(value, o.temperature) && o.temperature.value_or(-1) >= 0;
+        } else if (a == "--top-k") {
+            ok = read(value, o.top_k);
         } else if (a == "--top-p") {
             ok = read(value, o.top_p) && o.top_p.value_or(0) > 0 && o.top_p.value_or(0) <= 1;
         } else if (a == "--seed") {
@@ -294,8 +299,10 @@ Sampling sampling_of(const Options &opts, const gguf::File &f) {
     const auto recommended = [&f](const char *key) {
         return static_cast<float>(f.get_float(key).value_or(1));
     };
+    const std::optional<std::uint64_t> top_k = f.get_uint("general.sampling.top_k");
     return {
         .temperature = opts.temperature.value_or(recommended("general.sampling.temp")),
+        .top_k = opts.top_k.value_or(top_k ? static_cast<std::uint32_t>(*top_k) : 0),
         .top_p = opts.top_p.value_or(recommended("general.sampling.top_p")),
         .seed = opts.seed ? *opts.seed : std::random_device{}(),
     };
@@ -330,7 +337,7 @@ int run(std::span<char *const> args) {
     std::printf("Loaded in %.1f s. Thinking is %s, temperature %g", load_s.count(),
                 chat.thinking() ? "on" : "off", sampling.temperature);
     if (sampled) {
-        std::printf(", top-p %g, seed %u", sampling.top_p, sampling.seed);
+        std::printf(", top-k %u, top-p %g, seed %u", sampling.top_k, sampling.top_p, sampling.seed);
     }
     std::printf(". /help lists the commands.\n");
     loop(chat, isatty(STDIN_FILENO) != 0 && isatty(STDOUT_FILENO) != 0);
