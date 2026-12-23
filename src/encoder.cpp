@@ -243,11 +243,7 @@ MTL::CommandBuffer *encode_pass(MTL::CommandQueue *queue, const Encoder &enc, Pr
     return cb;
 }
 
-double run_pass(MTL::CommandBuffer *cb, const std::function<void()> &while_running,
-                Profile *profile) {
-    NS::AutoreleasePool *pool = NS::AutoreleasePool::alloc()->init();
-    cb->commit();
-    while_running();
+double finish_pass(MTL::CommandBuffer *cb, Profile *profile) {
     cb->waitUntilCompleted();
     const bool ok = cb->status() == MTL::CommandBufferStatusCompleted;
     if (!ok) {
@@ -258,8 +254,17 @@ double run_pass(MTL::CommandBuffer *cb, const std::function<void()> &while_runni
         profile->collect(ms);
     }
     cb->release();
-    pool->release();
     return ok ? ms : -1.0;
+}
+
+double run_pass(MTL::CommandBuffer *cb, const std::function<void()> &while_running,
+                Profile *profile) {
+    NS::AutoreleasePool *pool = NS::AutoreleasePool::alloc()->init();
+    cb->commit();
+    while_running();
+    const double ms = finish_pass(cb, profile);
+    pool->release();
+    return ms;
 }
 
 } // namespace qwen4

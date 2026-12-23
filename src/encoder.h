@@ -46,8 +46,7 @@ class Profile {
 
   private:
     friend class Encoder;
-    friend double run_pass(MTL::CommandBuffer *cb, const std::function<void()> &while_running,
-                           Profile *profile);
+    friend double finish_pass(MTL::CommandBuffer *cb, Profile *profile);
 
     struct Row {
         double ms = 0;
@@ -150,8 +149,10 @@ class Encoder {
 // profile may be nullptr.
 MTL::CommandBuffer *encode_pass(MTL::CommandQueue *queue, const Encoder &enc, Profile *profile);
 
-// Commits cb, calls while_running on the CPU, waits and releases cb. Returns its GPU time in ms, or
-// -1 if it failed.
+// Waits for a committed cb and releases it. Returns its GPU time in ms, or -1 if it failed.
+double finish_pass(MTL::CommandBuffer *cb, Profile *profile);
+
+// Commits cb, calls while_running on the CPU, then finish_pass.
 double run_pass(MTL::CommandBuffer *cb, const std::function<void()> &while_running,
                 Profile *profile);
 

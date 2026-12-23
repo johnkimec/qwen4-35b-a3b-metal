@@ -247,6 +247,13 @@ struct OutGateArgs {
     float eps;
 };
 
+// Same layout as PickArgs in next.metal.
+struct PickArgs {
+    std::uint32_t n_logits;
+    std::uint32_t n_blocks;
+    std::uint32_t step;
+};
+
 // Same layout as RouterArgs in ffn.metal.
 struct RouterArgs {
     std::uint32_t n_expert;
@@ -403,7 +410,7 @@ struct IndexerBatchArgs {
 };
 
 // The constants of the PLE n-gram hash, from the GGUF's qwen4exp.ple keys. Head h owns vocab[h]
-// rows of per_layer_token_embd, starting at row offset[h].
+// rows of per_layer_token_embd, starting at row offset[h]. Same layout as PleHash in next.metal.
 struct PleHash {
     std::uint64_t eos = 0;
     std::array<std::uint64_t, kPleNgram> multiplier{};
@@ -580,6 +587,8 @@ struct Pipelines {
     MTL::ComputePipelineState *qsa_attn_merge;
     MTL::ComputePipelineState *attn_gate;
     MTL::ComputePipelineState *matvec_r8;
+    MTL::ComputePipelineState *block_top_two;
+    MTL::ComputePipelineState *pick_next;
     // For batches of the prompt.
     MTL::ComputePipelineState *rms_norm_mul_1;
     MTL::ComputePipelineState *rms_norm_mul_8;
@@ -2432,7 +2441,14 @@ RefTokens read_tokens(const std::filesystem::path &manifest) {
     return RefTokens{int_array(json, "prompt_tokens"), int_array(json, "generated_tokens")};
 }
 
-// The two largest logits of a step. The first of equal ones wins, as in dump_llama.
+constexpr std::uint32_t kPickBlock = 1024; // logits per block in block_top_two
+
+std::uint32_t blocks_of(std::uint64_t vocab) {
+    return static_cast<std::uint32_t>((vocab + kPickBlock - 1) / kPickBlock);
+}
+
+// The two largest logits of a step. The first of equal ones wins, as in dump_llama. Same layout as
+// Top2 in next.metal.
 struct Top2 {
     std::uint32_t id = 0;
     std::uint32_t second_id = 0;
@@ -2474,6 +2490,50 @@ Top2 top_two(std::span<const float> logits) {
         }
     }
     return t;
+}
+
+// What the GPU needs to pick the next token itself, and what it picked.
+struct Picker {
+    MTL::Buffer *blocks; // Top2 of each block of kPickBlock logits
+    MTL::Buffer *hash;   // the PleHash
+    MTL::Buffer *seen;   // uint32, all tokens so far
+    MTL::Buffer *top;    // Top2 per step
+};
+
+Picker make_picker(const NewFloats &floats, const PleHash &hash, std::uint64_t vocab) {
+    constexpr std::uint32_t kTopFloats = sizeof(Top2) / sizeof(float);
+    const Picker p{
+        .blocks = floats(blocks_of(vocab) * kTopFloats),
+        .hash = floats(sizeof(PleHash) / sizeof(float)),
+        .seen = floats(kMaxTokens + 1),
+        .top = floats(kMaxTokens * kTopFloats),
+    };
+    if (p.hash != nullptr) {
+        std::memcpy(p.hash->contents(), &hash, sizeof(hash));
+    }
+    return p;
+}
+
+// The step's two largest logits (to pick.top), and what the next step reads, the token and its PLE
+// rows.
+void encode_pick(Encoder &enc, const Pipelines &p, const Picker &pick, MTL::Buffer *logits,
+                 std::uint64_t vocab, std::uint32_t step, MTL::Buffer *token, MTL::Buffer *rows) {
+    const PickArgs args{static_cast<std::uint32_t>(vocab), blocks_of(vocab), step};
+    enc.group("rest");
+    enc.setComputePipelineState(p.block_top_two);
+    enc.setBuffer(logits, 0, 0);
+    enc.setBuffer(pick.blocks, 0, 1);
+    enc.setBytes(&args, sizeof(args), 2);
+    enc.dispatchThreadgroups(MTL::Size(args.n_blocks, 1, 1), MTL::Size(kSimdWidth, 1, 1));
+    enc.setComputePipelineState(p.pick_next);
+    enc.setBuffer(pick.blocks, 0, 0);
+    enc.setBuffer(pick.hash, 0, 1);
+    enc.setBuffer(pick.seen, 0, 2);
+    enc.setBuffer(token, 0, 3);
+    enc.setBuffer(rows, 0, 4);
+    enc.setBuffer(pick.top, 0, 5);
+    enc.setBytes(&args, sizeof(args), 6);
+    enc.dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(kSimdWidth, 1, 1));
 }
 
 // Prints the tokens the engine generated next to the reference's. top holds the logits' top two
@@ -2762,6 +2822,8 @@ int run_bringup(int argc, char **argv) {
         .qsa_attn_merge = load("qsa.metal", "qsa_attn_merge"),
         .attn_gate = load("qsa.metal", "attn_gate"),
         .matvec_r8 = load("q8_0_matvec.metal", "q8_0_matvec_r8"),
+        .block_top_two = load("next.metal", "block_top_two"),
+        .pick_next = load("next.metal", "pick_next"),
         .rms_norm_mul_1 = load("rms_norm.metal", "rms_norm_mul_1"),
         .rms_norm_mul_8 = load("rms_norm.metal", "rms_norm_mul_8"),
         .matmul_q8_0 = load("matmul.metal", "matmul_q8_0"),
@@ -2827,6 +2889,7 @@ int run_bringup(int argc, char **argv) {
     }
     const HcMixBuffers head_mix = mix_buffers(floats); // norm, hc_norm, hc_gate, result_norm
     MTL::Buffer *logits = floats(static_cast<std::uint32_t>(vocab));
+    const Picker pick = make_picker(floats, ple_hash, vocab);
     std::optional<BatchBuffers> batch;
     if (generate && opts->batch) {
         batch = batch_buffers(floats, config.n_experts);
@@ -2920,6 +2983,16 @@ int run_bringup(int argc, char **argv) {
     // Every step's dispatches, recorded once for position 0.
     Encoder plan(access);
     encode(plan);
+    // note(johnkimec): the GPU picks the tokens only when nothing is dumped or profiled, since both
+    // need the CPU between two steps. --no-batch keeps the CPU's pick too, so real-check runs both.
+    const bool gpu_picks = generate && opts->batch && !dumping && !profile;
+    const std::size_t pick_first = plan.size();
+    const auto encode_step_pick = [&](std::uint32_t pos) {
+        encode_pick(plan, p, pick, logits, vocab, pos, token, ple.row_ids);
+    };
+    if (gpu_picks) {
+        encode_step_pick(0);
+    }
     qwen4::Profile *const prof = profile ? &*profile : nullptr;
     // The command buffer of one step. A step's number is its token's position.
     const auto encode_step = [&](std::size_t step) {
@@ -2929,6 +3002,10 @@ int run_bringup(int argc, char **argv) {
                 plan.rewrite(layer_first[i]);
                 encode_qsa_layer(plan, *qsa, layer_links[i], pos);
             }
+        }
+        if (gpu_picks) {
+            plan.rewrite(pick_first);
+            encode_step_pick(pos);
         }
         plan.end_rewrite();
         return qwen4::encode_pass(queue, plan, prof);
@@ -3072,6 +3149,31 @@ int run_bringup(int argc, char **argv) {
         // the CPU has before the step starts.
         const auto rows = ple_rows(ple_hash, std::span(tokens).first(step + 1));
         std::memcpy(ple.row_ids->contents(), rows.data(), sizeof(rows));
+        if (gpu_picks && step >= ref.prompt.size()) {
+            // The rest of the tokens. Each step reads what the one before picked, so it is queued
+            // while that one runs.
+            // note(johnkimec): with the CPU in between, the GPU waited 0.7 ms per token, mostly for
+            // the driver to start the next command buffer.
+            std::ranges::copy(tokens, static_cast<std::uint32_t *>(pick.seen->contents()));
+            MTL::CommandBuffer *running = encode_step(step);
+            running->commit();
+            for (; step < n_steps; ++step) {
+                MTL::CommandBuffer *queued = nullptr;
+                if (step + 1 < n_steps) {
+                    queued = encode_step(step + 1);
+                    queued->commit();
+                }
+                const double gpu_ms = qwen4::finish_pass(running, nullptr);
+                if (gpu_ms < 0) {
+                    return 1;
+                }
+                decode_gpu_ms += gpu_ms;
+                top.push_back(static_cast<const Top2 *>(pick.top->contents())[step]);
+                running = queued;
+            }
+            decode_ms += std::chrono::steady_clock::now() - t0;
+            break;
+        }
         // The states before this token, for the dump.
         for (std::size_t i = 0; i < n_layers; ++i) {
             if (auto *deltanet = std::get_if<DeltaNetLayer>(&layers[i]);
