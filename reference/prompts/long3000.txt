@@ -1,0 +1,312 @@
+서울의 지하철은 하루에 약 700만 명이 이용한다. 1974년에 1호선이 처음 개통되었고, 그 뒤로 노선이 계속 늘어났다.
+
+The lighthouse keeper had not spoken to anyone in eleven days when the small grey boat came around the headland. She put down her tea, wiped the salt from the window with her sleeve, and counted the people on board. There were three of them, and one was waving a red cloth. She took the
+
+src/generate.cpp
+#include "generate.h"
+
+#include <algorithm>
+#include <chrono>
+#include <stdexcept>
+#include <string>
+
+namespace qwen4 {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double ms_since(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+// Leaves the logits after the last token of prompt. False if it was cancelled.
+bool read_prompt(Engine &engine, std::span<const std::uint32_t> prompt,
+                 const std::function<bool()> &cancelled) {
+    std::size_t n = 0; // tokens read
+    while (prompt.size() - n >= kBatchMin) {
+        const std::size_t batch = std::min<std::size_t>(kBatch, prompt.size() - n);
+        n += batch;
+        engine.read_batch(prompt.first(n), batch, n == prompt.size());
+        if (cancelled()) {
+            return false;
+        }
+    }
+    while (n < prompt.size()) {
+        ++n;
+        engine.step(prompt.first(n), n < prompt.size());
+    }
+    return true;
+}
+
+} // namespace
+
+Generated generate(Engine &engine, const Tokenizer &tokenizer,
+                   std::span<const std::uint32_t> prompt, const GenerateOptions &opts) {
+    const std::size_t max_tokens = std::min(opts.max_tokens, kMaxTokens);
+    if (prompt.empty() || prompt.size() >= max_tokens) {
+        throw std::invalid_argument("a prompt of " + std::to_string(prompt.size()) +
+                                    " tokens, it can have 1 to " + std::to_string(max_tokens - 1));
+    }
+    Generated out;
+    auto start = Clock::now();
+    if (!read_prompt(engine, prompt, opts.cancelled)) {
+        out.stop = Stop::Cancelled;
+        out.prompt_ms = ms_since(start);
+        return out;
+    }
+    std::vector<std::uint32_t> seen(prompt.begin(), prompt.end());
+    const auto pick = [&] {
+        return opts.sampler != nullptr ? opts.sampler->pick(engine.logits())
+                                       : top_two(engine.logits()).id;
+    };
+    std::uint32_t token = pick();
+    out.prompt_ms = ms_since(start);
+    start = Clock::now();
+    while (true) {
+        if (tokenizer.ends_answer(token)) {
+            out.stop = Stop::End;
+            break;
+        }
+        seen.push_back(token);
+        out.tokens.push_back(token);
+        out.decode_ms = ms_since(start);
+        opts.on_token(token);
+        if (opts.cancelled()) {
+            out.stop = Stop::Cancelled;
+            break;
+        }
+        if (seen.size() == max_tokens) {
+            out.stop = Stop::Limit;
+            break;
+        }
+        const bool more = seen.size() + 1 < max_tokens;
+        if (opts.sampler != nullptr) {
+            engine.step(seen, more);
+            token = pick();
+            continue;
+        }
+        if (out.tokens.size() == 1) {
+            engine.start_picks(seen);
+        }
+        // note(johnkimec): the step after this one is queued before its token is known. if that
+        // turns out to be an end token, the queued step is of no use and stop_picks drops it.
+        token = engine.next_pick(more).top.id;
+    }
+    engine.stop_picks();
+    return out;
+}
+
+} // namespace qwen4
+
+src/chat_format.cpp
+#include "chat_format.h"
+
+#include "unicode.h"
+
+#include <cstddef>
+#include <optional>
+#include <stdexcept>
+#include <utility>
+
+namespace qwen4 {
+
+namespace {
+
+// FNV-1a of the template that format() follows, 11670 bytes.
+constexpr std::uint64_t kTemplateHash = 0xd24d67eb409a8198;
+
+std::uint64_t fnv1a(std::string_view s) {
+    std::uint64_t h = 0xcbf29ce484222325;
+    for (const char c : s) {
+        h = (h ^ static_cast<unsigned char>(c)) * 0x100000001b3;
+    }
+    return h;
+}
+
+// What Jinja's trim takes off (is_unicode_whitespace in llama.cpp's common/jinja/string.cpp).
+bool is_trimmed(std::uint32_t c) {
+    return char_class(c) == CharClass::Space || (c >= 0x1C && c <= 0x1F);
+}
+
+std::string_view trim(std::string_view s) {
+    while (!s.empty()) {
+        const Utf8Char u = utf8_char(s);
+        if (u.bytes == 0 || !is_trimmed(u.c)) {
+            break;
+        }
+        s.remove_prefix(u.bytes);
+    }
+    std::size_t end = 0; // after the last character that stays
+    for (std::size_t at = 0; at < s.size();) {
+        const Utf8Char u = utf8_char(s.substr(at));
+        at += u.bytes == 0 ? 1 : u.bytes;
+        if (u.bytes == 0 || !is_trimmed(u.c)) {
+            end = at;
+        }
+    }
+    return s.substr(0, end);
+}
+
+// Puts parts together, neighbours of the same kind as one.
+class Parts {
+  public:
+    void format(std::string_view text) { add(text, false); }
+    void input(std::string_view text) { add(text, true); }
+    std::vector<ChatPart> take() { return std::move(parts_); }
+
+  private:
+    void add(std::string_view text, bool input) {
+        if (text.empty()) {
+            return;
+        }
+        if (parts_.empty() || parts_.back().input != input) {
+            parts_.push_back({{}, input});
+        }
+        parts_.back().text += text;
+    }
+
+    std::vector<ChatPart> parts_;
+};
+
+} // namespace
+
+ChatFormat::ChatFormat(const gguf::File &f, const Tokenizer &tokenizer)
+    : tokenizer_(tokenizer), end_of_thinking_(tokenizer.special("</think>")) {
+    const std::optional<std::string> text = f.get_string("tokenizer.chat_template");
+    if (!text || fnv1a(*text) != kTemplateHash) {
+        throw std::runtime_error("the GGUF's chat template is not the one this program knows");
+    }
+}
+
+std::vector<ChatPart> ChatFormat::format(std::span<const Message> messages, bool thinking) {
+    Parts out;
+    out.format("<|im_start|>system\nReasoning effort is set to ");
+    out.format(thinking ? "high" : "off");
+    out.format(".<|im_end|>\n");
+    for (const Message &m : messages) {
+        if (m.role != Message::Role::Assistant) {
+            out.format("<|im_start|>");
+            out.input(m.role == Message::Role::System ? "system" : "user");
+            out.format("\n");
+            out.input(m.content);
+            out.format("<|im_end|>\n");
+            continue;
+        }
+        out.format("<|im_start|>assistant\n<think>");
+        out.input(trim(m.thinking));
+        out.format("</think>");
+        out.input(trim(m.content));
+        out.format("<|im_end|>\n");
+    }
+    out.format("<|im_start|>assistant\n<think>");
+    if (!thinking) {
+        out.format("</think>");
+    }
+    return out.take();
+}
+
+std::vector<std::uint32_t> ChatFormat::encode(std::span<const Message> messages,
+                                              bool thinking) const {
+    std::vector<std::uint32_t> ids;
+    for (const ChatPart &part : format(messages, thinking)) {
+        const auto of_part =
+            tokenizer_.encode(part.text, part.input ? Specials::Plain : Specials::Parse);
+        ids.insert(ids.end(), of_part.begin(), of_part.end());
+    }
+    return ids;
+}
+
+} // namespace qwen4
+
+src/unicode.cpp
+#include "unicode.h"
+
+#include <algorithm>
+#include <array>
+#include <iterator>
+#include <utility>
+
+namespace qwen4 {
+
+namespace {
+
+// The length of a character by its first byte, 0 for a byte that cannot start one.
+std::size_t utf8_length(std::uint32_t first) {
+    if (first < 0x80) {
+        return 1;
+    }
+    if (first < 0xC0 || first >= 0xF8) {
+        return 0;
+    }
+    return first < 0xE0 ? 2 : first < 0xF0 ? 3 : 4;
+}
+
+std::uint32_t byte(char c) { return static_cast<unsigned char>(c); }
+
+bool is_continuation(char c) { return (byte(c) & 0xC0U) == 0x80; }
+
+} // namespace
+
+CharClass char_class(std::uint32_t c) {
+    const std::span<const CharRange> table = char_table();
+    const auto after = std::ranges::upper_bound(table, c, {}, &CharRange::first);
+    return std::prev(after)->cls;
+}
+
+// The same characters as unicode_cpt_from_utf8 in llama.cpp's src/unicode.cpp.
+// note(johnkimec): overlong forms and anything past U+10FFFF are refused, but the surrogates U+D800
+// to U+DFFF are let through as there.
+Utf8Char utf8_char(std::string_view s) {
+    const std::uint32_t first = byte(s[0]);
+    const std::size_t n = utf8_length(first);
+    if (n == 0 || s.size() < n) {
+        return {};
+    }
+    if (n == 1) {
+        return {first, 1};
+    }
+    std::uint32_t c = first & (0x7FU >> n);
+    for (std::size_t i = 1; i < n; ++i) {
+        if (!is_continuation(s[i])) {
+            return {};
+        }
+        c = (c << 6U) | (byte(s[i]) & 0x3FU);
+    }
+    constexpr std::array<std::uint32_t, 5> kSmallest{0, 0, 0x80, 0x800, 0x10000};
+    if (c < kSmallest.at(n) || c > 0x10FFFF) {
+        return {};
+    }
+    return {c, n};
+}
+
+std::string Utf8Stream::push(std::string_view bytes) {
+    held_ += bytes;
+    std::string out;
+    std::string_view rest = held_;
+    while (!rest.empty()) {
+        const Utf8Char u = utf8_char(rest);
+        if (u.bytes == 0 && rest.size() < utf8_length(byte(rest[0])) &&
+            std::ranges::all_of(rest.substr(1), is_continuation)) {
+            break; // more bytes may complete it
+        }
+        // note(johnkimec): utf8_char lets surrogates through for the tokenizer, but they are not
+        // valid in UTF-8.
+        const bool surrogate = u.c >= 0xD800 && u.c < 0xE000;
+        out += u.bytes == 0 || surrogate ? kReplacementUtf8 : rest.substr(0, u.bytes);
+        rest.remove_prefix(std::max<std::size_t>(u.bytes, 1));
+    }
+    held_ = std::string(rest);
+    return out;
+}
+
+std::string Utf8Stream::finish() {
+    return std::exchange(held_, {}).empty() ? std::string() : std::string(kReplacementUtf8);
+}
+
+} // namespace qwen4
+
+
+Questions about the text above, each with a short answer.
+1. When did the first subway line in Seoul open?
+Answer:

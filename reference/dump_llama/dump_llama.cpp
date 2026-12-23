@@ -33,6 +33,9 @@ struct dump_state {
     std::map<std::string, int> seen;  // name -> count this step
     std::regex filter;
     bool use_filter = false;
+    std::regex always;
+    bool use_always = false;
+    bool early = false;  // with --last, a step that is not saved
     std::vector<uint8_t> buf;
     int n_saved = 0;
 };
@@ -93,9 +96,16 @@ static bool is_checkpoint(const ggml_tensor * t) {
            std::strncmp(n, "node_", 5) != 0 && std::strncmp(n, "leaf_", 5) != 0;
 }
 
+static bool is_wanted(const dump_state & st, const char * name) {
+    if (st.early) {
+        return st.use_always && std::regex_search(name, st.always);
+    }
+    return !st.use_filter || std::regex_search(name, st.filter);
+}
+
 static bool eval_cb(ggml_tensor * t, bool ask, void * user_data) {
     auto * st = (dump_state *) user_data;
-    const bool wanted = is_checkpoint(t) && (!st->use_filter || std::regex_search(t->name, st->filter));
+    const bool wanted = is_checkpoint(t) && is_wanted(*st, t->name);
     if (ask) {
         return wanted;
     }
@@ -133,16 +143,19 @@ static bool eval_cb(ggml_tensor * t, bool ask, void * user_data) {
 static void usage(const char * argv0) {
     fprintf(stderr,
             "usage: %s -m model.gguf -o out_dir (-p prompt | --tokens file) [-n n_predict=16]\n"
-            "          [-ngl n_gpu_layers=99] [--filter regex]\n",
+            "          [-ngl n_gpu_layers=99] [--filter regex] [--last n [--always regex]]\n"
+            "  --last    of the prompt only save the last n steps\n"
+            "  --always  but save these tensors at every step\n",
             argv0);
 }
 
 int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
 
-    std::string model_path, out_dir, prompt, tokens_path, filter;
+    std::string model_path, out_dir, prompt, tokens_path, filter, always;
     int n_predict = 16;
     int ngl = 99;
+    int last = 0;  // 0 for all
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -156,6 +169,8 @@ int main(int argc, char ** argv) {
         else if (a == "-n")        n_predict   = std::stoi(next());
         else if (a == "-ngl")      ngl         = std::stoi(next());
         else if (a == "--filter")  filter      = next();
+        else if (a == "--last")    last        = std::stoi(next());
+        else if (a == "--always")  always      = next();
         else { usage(argv[0]); return 1; }
     }
     if (model_path.empty() || out_dir.empty() || prompt.empty() == tokens_path.empty()) {
@@ -194,6 +209,10 @@ int main(int argc, char ** argv) {
         st.filter = std::regex(filter);
         st.use_filter = true;
     }
+    if (!always.empty()) {
+        st.always = std::regex(always);
+        st.use_always = true;
+    }
 
     // note(johnkimec): batch 1 on purpose. the engine is decode-first, and DeltaNet/attention take
     // a different path for multi-token batches, so the reference must be token-by-token too.
@@ -224,7 +243,10 @@ int main(int argc, char ** argv) {
         char dname[32];
         snprintf(dname, sizeof(dname), "step%03d", step);
         st.step_dir = fs::path(out_dir) / dname;
-        fs::create_directories(st.step_dir);
+        st.early = last > 0 && step + last < (int) prompt_tokens.size();
+        if (!st.early || st.use_always) {
+            fs::create_directories(st.step_dir);
+        }
         st.seen.clear();
         st.n_saved = 0;
 
@@ -241,7 +263,9 @@ int main(int argc, char ** argv) {
 
         const float * logits = llama_get_logits_ith(ctx, -1);
         std::vector<float> lv(logits, logits + n_vocab);
-        write_npy(st.step_dir / "logits.npy", lv, {n_vocab});
+        if (!st.early) {
+            write_npy(st.step_dir / "logits.npy", lv, {n_vocab});
+        }
         const llama_token argmax = (llama_token) (std::max_element(lv.begin(), lv.end()) - lv.begin());
 
         fprintf(stderr, "step %3d  in %6d  argmax %6d  tensors %d\n", step, tok, argmax, st.n_saved);

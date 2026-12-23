@@ -1,0 +1,665 @@
+서울의 지하철은 하루에 약 700만 명이 이용한다. 1974년에 1호선이 처음 개통되었고, 그 뒤로 노선이 계속 늘어났다.
+
+The lighthouse keeper had not spoken to anyone in eleven days when the small grey boat came around the headland. She put down her tea, wiped the salt from the window with her sleeve, and counted the people on board. There were three of them, and one was waving a red cloth. She took the
+
+src/engine.cpp
+#include "engine.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <variant>
+
+namespace qwen4 {
+
+namespace {
+
+std::uint32_t blocks_of(std::uint64_t vocab) {
+    return static_cast<std::uint32_t>((vocab + kPickBlock - 1) / kPickBlock);
+}
+
+Picker make_picker(const NewFloats &floats, const PleHash &hash, std::uint64_t vocab) {
+    constexpr std::uint32_t kTopFloats = sizeof(Top2) / sizeof(float);
+    const Picker p{
+        .blocks = floats(blocks_of(vocab) * kTopFloats),
+        .hash = floats(sizeof(PleHash) / sizeof(float)),
+        .seen = floats(kMaxTokens + 1),
+        .top = floats(kMaxTokens * kTopFloats),
+    };
+    if (p.hash != nullptr) {
+        std::memcpy(p.hash->contents(), &hash, sizeof(hash));
+    }
+    return p;
+}
+
+MTL::Device *default_device() {
+    MTL::Device *device = MTL::CreateSystemDefaultDevice();
+    if (device == nullptr) {
+        throw std::runtime_error("no Metal device");
+    }
+    return device;
+}
+
+} // namespace
+
+Top2 top_two(std::span<const float> logits) {
+    // note(johnkimec): the largest of each block first, one maximum per lane, which the compiler
+    // turns into vector code. only a block that beats the second best so far is searched, and there
+    // are few of those among 248320 logits.
+    constexpr std::size_t kBlock = 512;
+    constexpr std::size_t kLanes = 16;
+    Top2 t;
+    for (std::size_t first = 0; first < logits.size(); first += kBlock) {
+        const auto block = logits.subspan(first, std::min(kBlock, logits.size() - first));
+        std::array<float, kLanes> top{};
+        top.fill(-std::numeric_limits<float>::infinity());
+        for (std::size_t i = 0; i + kLanes <= block.size(); i += kLanes) {
+            for (std::size_t k = 0; k < kLanes; ++k) {
+                top[k] = std::max(top[k], block[i + k]);
+            }
+        }
+        // A last block that does not fill the lanes is always searched.
+        if (block.size() % kLanes == 0 && *std::ranges::max_element(top) <= t.second_logit) {
+            continue;
+        }
+        for (std::size_t i = 0; i < block.size(); ++i) {
+            const auto id = static_cast<std::uint32_t>(first + i);
+            if (block[i] > t.logit) {
+                t.second_id = t.id;
+                t.second_logit = t.logit;
+                t.id = id;
+                t.logit = block[i];
+            } else if (block[i] > t.second_logit) {
+                t.second_id = id;
+                t.second_logit = block[i];
+            }
+        }
+    }
+    return t;
+}
+
+Pipelines Engine::load_pipelines() {
+    const auto load = [this](const char *file, const char *kernel) {
+        Access a;
+        MTL::ComputePipelineState *pso = make_pipeline(device_, file, kernel, &a);
+        if (pso == nullptr) {
+            throw std::runtime_error(std::string("no pipeline for ") + kernel);
+        }
+        loaded_.push_back(pso);
+        access_[pso] = a;
+        if (profile_) {
+            profile_->name(pso, kernel);
+        }
+        return pso;
+    };
+    return Pipelines{
+        .embed = load("embed.metal", "embed_q8_0"),
+        .rms_norm = load("rms_norm.metal", "rms_norm"),
+        .mul = load("elementwise.metal", "mul_f32"),
+        .scale = load("elementwise.metal", "scale_f32"),
+        .matvec = load("q8_0_matvec.metal", "q8_0_matvec_r1"),
+        .hc_norm = load("hc.metal", "hc_norm"),
+        .hc_down_q8_0 = load("hc.metal", "hc_down_q8_0"),
+        .hc_down_bf16 = load("hc.metal", "hc_down_bf16"),
+        .hc_up_mix_q8_0 = load("hc.metal", "hc_up_mix_q8_0"),
+        .hc_up_mix_bf16 = load("hc.metal", "hc_up_mix_bf16"),
+        .bf16_matvec = load("bf16_matvec.metal", "bf16_matvec_r1"),
+        .gdn_gates = load("deltanet.metal", "gdn_gates"),
+        .gdn_conv_norm = load("deltanet.metal", "gdn_conv_norm"),
+        .gdn_recurrent = load("deltanet.metal", "gdn_recurrent"),
+        .gdn_norm_gate = load("deltanet.metal", "gdn_norm_gate"),
+        .hc_post = load("hc.metal", "hc_post"),
+        .hc_post_norm = load("hc.metal", "hc_post_norm"),
+        .swiglu = load("elementwise.metal", "swiglu_f32"),
+        .f32_matvec = load("f32_matvec.metal", "f32_matvec"),
+        .shexp_gate = load("ffn.metal", "shexp_gate"),
+        .moe_router = load("ffn.metal", "moe_router"),
+        .expert_matvec = load("q4k_matvec.metal", "q4k_matvec_id"),
+        .moe_combine = load("ffn.metal", "moe_combine"),
+        .ple_lookup = load("ple.metal", "ple_lookup"),
+        .ple_gate_value = load("ple.metal", "ple_gate"),
+        .ple_conv = load("ple.metal", "ple_conv"),
+        .split_q_gate = load("qsa.metal", "split_q_gate"),
+        .mul_head = load("qsa.metal", "mul_head"),
+        .rope = load("qsa.metal", "rope"),
+        .store_f16 = load("qsa.metal", "store_f16"),
+        .indexer_new_key = load("qsa.metal", "indexer_new_key"),
+        .indexer_select = load("qsa.metal", "indexer_select"),
+        .qsa_attn = load("qsa.metal", "qsa_attn"),
+        .qsa_attn_merge = load("qsa.metal", "qsa_attn_merge"),
+        .attn_gate = load("qsa.metal", "attn_gate"),
+        .matvec_r8 = load("q8_0_matvec.metal", "q8_0_matvec_r8"),
+        .block_top_two = load("next.metal", "block_top_two"),
+        .pick_next = load("next.metal", "pick_next"),
+        .rms_norm_mul_1 = load("rms_norm.metal", "rms_norm_mul_1"),
+        .rms_norm_mul_8 = load("rms_norm.metal", "rms_norm_mul_8"),
+        .matmul_q8_0 = load("matmul.metal", "matmul_q8_0"),
+        .matmul_bf16 = load("matmul.metal", "matmul_bf16"),
+        .matmul_f32 = load("matmul.metal", "matmul_f32"),
+        .matmul_q8_0_wide = load("matmul.metal", "matmul_q8_0_wide"),
+        .matmul_bf16_wide = load("matmul.metal", "matmul_bf16_wide"),
+        .matmul_q8_0_wide_one_sum = load("matmul.metal", "matmul_q8_0_wide_one_sum"),
+        .matmul_bf16_wide_one_sum = load("matmul.metal", "matmul_bf16_wide_one_sum"),
+        .embed_batch = load("embed.metal", "embed_batch"),
+        .hc_low_batch = load("hc.metal", "hc_low_batch"),
+        .hc_mix_batch = load("hc.metal", "hc_mix_batch"),
+        .hc_post_batch = load("hc.metal", "hc_post_batch"),
+        .gdn_gates_batch = load("deltanet.metal", "gdn_gates_batch"),
+        .gdn_conv_batch = load("deltanet.metal", "gdn_conv_batch"),
+        .gdn_recurrent_batch = load("deltanet.metal", "gdn_recurrent_batch"),
+        .gdn_out_gate_batch = load("deltanet.metal", "gdn_out_gate_batch"),
+        .shexp_gate_batch = load("ffn.metal", "shexp_gate_batch"),
+        .moe_router_batch = load("ffn.metal", "moe_router_batch"),
+        .expert_order = load("ffn.metal", "expert_order"),
+        .expert_tiles = load("ffn.metal", "expert_tiles"),
+        .experts_batch = load("q4k_matvec.metal", "q4k_experts_batch"),
+        .moe_combine_batch = load("ffn.metal", "moe_combine_batch"),
+        .ple_gate_batch = load("ple.metal", "ple_gate_batch"),
+        .ple_conv_batch = load("ple.metal", "ple_conv_batch"),
+        .rope_batch = load("qsa.metal", "rope_batch"),
+        .indexer_store_batch = load("qsa.metal", "indexer_store_batch"),
+        .indexer_pool_batch = load("qsa.metal", "indexer_pool_batch"),
+        .indexer_store_pool_batch = load("qsa.metal", "indexer_store_pool_batch"),
+        .qsa_attn_batch = load("qsa.metal", "qsa_attn_batch"),
+    };
+}
+
+// The weights on the GPU, one no-copy buffer per shard.
+Weights Engine::map_weights(const gguf::Model &f) {
+    Weights w;
+    for (const gguf::File &shard : f.shards) {
+        w.shards.push_back(buffers_.emplace_back(
+            new_no_copy_buffer(device_, shard.map.data(), shard.map.mapped_size())));
+    }
+    return w;
+}
+
+MTL::Buffer *Engine::new_floats(std::uint32_t n) {
+    return buffers_.emplace_back(
+        device_->newBuffer(std::size_t{n} * sizeof(float), MTL::ResourceStorageModeShared));
+}
+
+std::vector<Layer> Engine::make_layers(const gguf::Model &f, bool ref_f16_inputs) {
+    const NewFloats floats = [this](std::uint32_t n) { return new_floats(n); };
+    std::vector<Layer> layers;
+    for (std::size_t i = 0; i < config_.recurrent.size(); ++i) {
+        const int n = static_cast<int>(i);
+        if (config_.recurrent[i]) {
+            layers.emplace_back(make_deltanet_layer(f, n, config_.n_experts, floats));
+            continue;
+        }
+        QsaLayer layer = make_qsa_layer(f, n, config_.n_experts, floats);
+        if (ref_f16_inputs) {
+            layer.qb.f16 = f16_input_buffers(floats);
+        }
+        layers.emplace_back(layer);
+    }
+    return layers;
+}
+
+Engine::Engine(const gguf::Model &f, const Config &config, const EngineOptions &opts)
+    : pool_(NS::AutoreleasePool::alloc()->init()), config_(config), embd_(embedding_table(f)),
+      vocab_(embd_.ne[1]), head_gamma_(need(f, "output_hc_norm.weight", gguf::Type::F32, kHc, 1)),
+      head_down_(need(f, "output_hc_down.weight", gguf::Type::BF16, kHc, kLowRank)),
+      head_up_(need(f, "output_hc_up.weight", gguf::Type::BF16, kLowRank, kHc)),
+      output_w_(need(f, "output.weight", gguf::Type::Q8_0, kEmbd, vocab_)),
+      device_(default_device()),
+      profile_(opts.profile ? std::optional<Profile>(std::in_place, device_, opts.profile_kernels)
+                            : std::nullopt),
+      p_(load_pipelines()), queue_(device_->newCommandQueue()), weights_(map_weights(f)),
+      token_(new_floats(1)), x_(new_floats(kEmbd)), streams_(new_floats(kHc)),
+      ple_(make_ple(f, [this](std::uint32_t n) { return new_floats(n); })),
+      ple_hash_(read_ple_hash(f.meta(), ple_.table.ne[1])),
+      layers_(make_layers(f, opts.ref_f16_inputs)),
+      head_mix_(mix_buffers([this](std::uint32_t n) { return new_floats(n); })),
+      logits_(new_floats(static_cast<std::uint32_t>(vocab_))),
+      pick_(make_picker([this](std::uint32_t n) { return new_floats(n); }, ple_hash_, vocab_)),
+      pregate_copy_(layers_.size(), nullptr), plan_(access_), layer_first_(layers_.size()),
+      layer_links_(layers_.size()), picks_(opts.picks) {
+    if (opts.batch) {
+        batch_ =
+            batch_buffers([this](std::uint32_t n) { return new_floats(n); }, config_.n_experts);
+    }
+    // The last layer works attn_pregate out for one token only.
+    for (std::size_t i = 0; i < opts.keep_pregate.size() && i + 1 < layers_.size(); ++i) {
+        if (opts.keep_pregate[i] && std::holds_alternative<QsaLayer>(layers_[i])) {
+            pregate_copy_[i] = new_floats(kBatch * kAttnOut);
+        }
+    }
+    if (std::ranges::find(buffers_, nullptr) != buffers_.end()) {
+        throw std::runtime_error("buffer allocation failed");
+    }
+
+    // The weights and buffers mapped for the GPU now, not when the first command buffer uses them.
+    // note(johnkimec): llama.cpp does the same while it loads a model (ggml_metal_buffer_rset_init
+    // in ggml-metal-device.m), so its prompt time does not include this either.
+    const auto map_start = std::chrono::steady_clock::now();
+    resident_ = make_resident(device_, buffers_);
+    if (resident_ == nullptr) {
+        throw std::runtime_error("the model does not fit in GPU memory");
+    }
+    queue_->addResidencySet(resident_);
+    const std::chrono::duration<double, std::milli> map_ms =
+        std::chrono::steady_clock::now() - map_start;
+    map_ms_ = map_ms.count();
+    record();
+}
+
+Engine::~Engine() {
+    drop_steps();
+    resident_->endResidency();
+    resident_->release();
+    for (MTL::Buffer *b : buffers_) {
+        b->release();
+    }
+    queue_->release();
+    for (MTL::ComputePipelineState *pso : loaded_) {
+        pso->release();
+    }
+    device_->release();
+    pool_->release();
+}
+
+// Waits for the queued step, and forgets the one that is only encoded.
+void Engine::drop_steps() {
+    stop_picks();
+    if (next_ != nullptr) {
+        std::exchange(next_, nullptr)->release();
+    }
+}
+
+// All that is kept from token to token, the states of DeltaNet and PLE and the caches of QSA.
+std::vector<MTL::Buffer *> Engine::state() const {
+    std::vector<MTL::Buffer *> kept{ple_.hist};
+    for (const Layer &layer : layers_) {
+        if (const auto *deltanet = std::get_if<DeltaNetLayer>(&layer)) {
+            kept.insert(kept.end(), {deltanet->db.conv_state, deltanet->db.gdn_state});
+        } else {
+            const QsaBuffers &b = std::get<QsaLayer>(layer).qb;
+            kept.insert(kept.end(), {b.k_cache, b.v_cache, b.idx_cache});
+        }
+    }
+    return kept;
+}
+
+void Engine::reset() {
+    drop_steps();
+    for (MTL::Buffer *b : state()) {
+        std::memset(b->contents(), 0, b->length());
+    }
+}
+
+// QSA layer i at position pos, into the plan. Its arguments, cache offsets and sizes are the only
+// things that change from token to token.
+void Engine::encode_qsa_layer(std::size_t i, std::uint32_t pos) {
+    encode_layer(plan_, p_, weights_, std::get<QsaLayer>(layers_[i]), layer_links_[i],
+                 {.eps = config_.eps, .freq_base = config_.freq_base, .pos = pos});
+}
+
+// The output norm is a blend without inject rows. Then the LM head, a vocab-long matvec. in is
+// nullptr if the last layer did the blend's norm.
+void Engine::encode_head(Encoder &enc, MTL::Buffer *in) {
+    encode_hc_mix(enc, p_, HcMixWeights{weights_, head_gamma_, head_down_, head_up_, 0}, in,
+                  head_mix_, config_.eps);
+    enc.group("LM head");
+    encode_matvec<8>(enc, p_.matvec_r8, weights_, output_w_, head_mix_.mixed, logits_, kEmbd,
+                     static_cast<std::uint32_t>(vocab_));
+}
+
+// The step's two largest logits (to pick_.top), and what the next step reads, the token and its PLE
+// rows.
+void Engine::encode_pick(std::uint32_t pos) {
+    const PickArgs args{static_cast<std::uint32_t>(vocab_), blocks_of(vocab_), pos};
+    plan_.group("rest");
+    plan_.setComputePipelineState(p_.block_top_two);
+    plan_.setBuffer(logits_, 0, 0);
+    plan_.setBuffer(pick_.blocks, 0, 1);
+    plan_.setBytes(&args, sizeof(args), 2);
+    plan_.dispatchThreadgroups(MTL::Size(args.n_blocks, 1, 1), MTL::Size(kSimdWidth, 1, 1));
+    plan_.setComputePipelineState(p_.pick_next);
+    plan_.setBuffer(pick_.blocks, 0, 0);
+    plan_.setBuffer(pick_.hash, 0, 1);
+    plan_.setBuffer(pick_.seen, 0, 2);
+    plan_.setBuffer(token_, 0, 3);
+    plan_.setBuffer(ple_.row_ids, 0, 4);
+    plan_.setBuffer(pick_.top, 0, 5);
+    plan_.setBytes(&args, sizeof(args), 6);
+    plan_.dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(kSimdWidth, 1, 1));
+}
+
+// One token's dispatches into the plan.
+void Engine::record() {
+    const EmbedArgs embed_args{kEmbd, kStreams};
+    plan_.group("rest");
+    // Embedding: x, and the streams as 4 copies of it (hc_init).
+    plan_.setComputePipelineState(p_.embed);
+    weights_.bind(plan_, embd_, 0);
+    plan_.setBuffer(token_, 0, 1);
+    plan_.setBuffer(x_, 0, 2);
+    plan_.setBuffer(streams_, 0, 3);
+    plan_.setBytes(&embed_args, sizeof(embed_args), 4);
+    plan_.dispatchThreads(MTL::Size(kEmbd, 1, 1), MTL::Size(256, 1, 1));
+
+    const std::size_t n_layers = layers_.size();
+    MTL::Buffer *in = streams_; // each layer's input, the output of the one before
+    for (std::size_t i = 0; i < n_layers; ++i) {
+        if (i == kPleLayer) {
+            encode_ple(plan_, p_, weights_, ple_, in, config_.eps);
+            in = ple_.streams;
+        }
+        layer_first_[i] = plan_.size();
+        // PLE changes the streams between two layers, so a norm before it would be of no use.
+        layer_links_[i] = {.in = in, .normed = i > 0 && i != kPleLayer, .next = std::nullopt};
+        if (i + 1 == n_layers) {
+            layer_links_[i].next = NextBlend{&head_gamma_, &head_mix_};
+        } else if (i + 1 != kPleLayer) {
+            layer_links_[i].next =
+                std::visit([](const auto &l) { return NextBlend{l.w.attn_gamma, &l.b.attn_mix}; },
+                           layers_[i + 1]);
+        }
+        if (const auto *deltanet = std::get_if<DeltaNetLayer>(&layers_[i])) {
+            encode_layer(plan_, p_, weights_, *deltanet, layer_links_[i], config_.eps);
+        } else {
+            encode_qsa_layer(i, 0);
+        }
+        in = std::visit([](const auto &l) { return l.b.out; }, layers_[i]);
+    }
+    last_streams_ = in;
+    encode_head(plan_, nullptr);
+    pick_first_ = plan_.size();
+    if (picks_) {
+        encode_pick(0);
+    }
+}
+
+// The command buffer of one step.
+MTL::CommandBuffer *Engine::encode_step(std::size_t pos) {
+    if (pos >= kMaxTokens) {
+        throw std::logic_error("no step at position " + std::to_string(pos) +
+                               ", the caches are full");
+    }
+    const auto at = static_cast<std::uint32_t>(pos);
+    for (std::size_t i = 0; i < layers_.size(); ++i) {
+        if (std::holds_alternative<QsaLayer>(layers_[i])) {
+            plan_.rewrite(layer_first_[i]);
+            encode_qsa_layer(i, at);
+        }
+    }
+    if (picks_) {
+        plan_.rewrite(pick_first_);
+        encode_pick(at);
+    }
+    plan_.end_rewrite();
+    return encode_pass(queue_, plan_, profile());
+}
+
+// The token and its PLE rows, which the next step reads.
+// note(johnkimec): hashed on the CPU as llama.cpp does. it needs only the token ids, which the CPU
+// has before the step starts.
+void Engine::set_inputs(std::span<const std::uint32_t> seen) {
+    std::memcpy(token_->contents(), &seen.back(), sizeof(std::uint32_t));
+    const auto rows = ple_rows(ple_hash_, seen);
+    std::memcpy(ple_.row_ids->contents(), rows.data(), sizeof(rows));
+}
+
+void Engine::read_batch(std::span<const std::uint32_t> seen, std::size_t n, bool output) {
+    const std::size_t first = seen.size() - n;
+    if (!batch_ || n == 0 || n > kBatch || first % kBatch != 0 || seen.size() > kMaxTokens) {
+        throw std::logic_error("read_batch: a batch of " + std::to_string(n) + " at position " +
+                               std::to_string(first));
+    }
+    std::memcpy(batch_->tokens->contents(), &seen[first], n * sizeof(std::uint32_t));
+    for (std::size_t t = 0; t < n; ++t) {
+        const auto rows = ple_rows(ple_hash_, seen.first(first + t + 1));
+        std::memcpy(static_cast<char *>(batch_->ple_rows->contents()) + (t * sizeof(rows)),
+                    rows.data(), sizeof(rows));
+    }
+    Encoder enc(access_);
+    const std::uint32_t last_row =
+        encode_batch(enc, p_, weights_, *batch_,
+                     {.eps = config_.eps,
+                      .freq_base = config_.freq_base,
+                      .pos = static_cast<std::uint32_t>(first)},
+                     static_cast<std::uint32_t>(n), embd_, layers_, ple_, pregate_copy_, output);
+    if (output) {
+        // The last token's streams to where the one-token path has them.
+        const EltArgs copy_args{kHc, 1.0F};
+        enc.setComputePipelineState(p_.scale);
+        enc.setBuffer(batch_->streams, std::size_t{last_row} * kHc * sizeof(float), 0);
+        enc.setBuffer(last_streams_, 0, 1);
+        enc.setBytes(&copy_args, sizeof(copy_args), 2);
+        dispatch_elementwise(enc, kHc);
+        encode_head(enc, last_streams_);
+    }
+    if (run_pass(encode_pass(queue_, enc, profile()), [] {}, profile()) < 0) {
+        throw std::runtime_error("the GPU failed on a batch of the prompt");
+    }
+}
+
+double Engine::step(std::span<const std::uint32_t> seen, bool more) {
+    const std::size_t pos = seen.size() - 1;
+    set_inputs(seen);
+    // note(johnkimec): the next step is encoded while the GPU runs this one. it needs only its
+    // position, since the token and the PLE rows are read from buffers when it starts. a profile
+    // reads one step's timestamps before it can take the next one's.
+    MTL::CommandBuffer *cb = next_ != nullptr ? next_ : encode_step(pos);
+    next_ = nullptr;
+    const double gpu_ms = run_pass(
+        cb,
+        [&] {
+            if (!profile_ && more) {
+                next_ = encode_step(pos + 1);
+            }
+        },
+        profile());
+    if (gpu_ms < 0) {
+        throw std::runtime_error("the GPU failed at position " + std::to_string(pos));
+    }
+    return gpu_ms;
+}
+
+// note(johnkimec): each step reads what the one before picked, so it is queued while that one runs.
+// with the CPU in between, the GPU waited 0.7 ms per token, mostly for the driver to start the next
+// command buffer.
+void Engine::start_picks(std::span<const std::uint32_t> seen) {
+    set_inputs(seen);
+    std::ranges::copy(seen, static_cast<std::uint32_t *>(pick_.seen->contents()));
+    running_pos_ = seen.size() - 1;
+    running_ = encode_step(running_pos_);
+    running_->commit();
+}
+
+Engine::Pick Engine::next_pick(bool more) {
+    MTL::CommandBuffer *queued = nullptr;
+    if (more) {
+        queued = encode_step(running_pos_ + 1);
+        queued->commit();
+    }
+    const double gpu_ms = finish_pass(running_, nullptr);
+    running_ = queued;
+    if (gpu_ms < 0) {
+        throw std::runtime_error("the GPU failed at position " + std::to_string(running_pos_));
+    }
+    return {static_cast<const Top2 *>(pick_.top->contents())[running_pos_++], gpu_ms};
+}
+
+void Engine::stop_picks() {
+    if (running_ != nullptr) {
+        finish_pass(std::exchange(running_, nullptr), nullptr);
+    }
+}
+
+} // namespace qwen4
+
+src/chat.cpp
+#include "chat.h"
+
+#include "unicode.h"
+
+#include <utility>
+
+namespace qwen4 {
+
+Chat::Chat(Engine &engine, const Tokenizer &tokenizer, const ChatFormat &format, std::string system,
+           bool thinking, Sampler *sampler)
+    : engine_(engine), tokenizer_(tokenizer), format_(format), thinking_(thinking),
+      sampler_(sampler) {
+    if (!system.empty()) {
+        messages_.push_back({Message::Role::System, std::move(system), {}});
+    }
+}
+
+void Chat::clear() {
+    const bool system = !messages_.empty() && messages_[0].role == Message::Role::System;
+    messages_.resize(system ? 1 : 0);
+}
+
+std::vector<std::uint32_t> Chat::prompt(std::string_view text) const {
+    std::vector<Message> messages = messages_;
+    messages.push_back({Message::Role::User, std::string(text), {}});
+    return format_.encode(messages, thinking_);
+}
+
+Reply Chat::say(std::string text, const OnText &on_text, const std::function<bool()> &cancelled) {
+    const std::vector<std::uint32_t> ids = prompt(text);
+    Reply reply{.generated = {}, .prompt_tokens = ids.size(), .message = {}};
+    reply.message.role = Message::Role::Assistant;
+
+    // What is kept is what was shown, so that the next turn's text is valid UTF-8 too.
+    bool thinking = thinking_;
+    Utf8Stream stream;
+    const auto add = [&](const std::string &piece) {
+        if (!piece.empty()) {
+            (thinking ? reply.message.thinking : reply.message.content) += piece;
+            on_text(piece, thinking);
+        }
+    };
+    engine_.reset();
+    reply.generated = generate(engine_, tokenizer_, ids,
+                               {.sampler = sampler_,
+                                .on_token =
+                                    [&](std::uint32_t id) {
+                                        if (thinking && id == format_.end_of_thinking()) {
+                                            add(stream.finish());
+                                            thinking = false;
+                                            return;
+                                        }
+                                        add(stream.push(tokenizer_.piece(id)));
+                                    },
+                                .cancelled = cancelled});
+    add(stream.finish());
+    if (reply.generated.stop != Stop::Cancelled || !reply.generated.tokens.empty()) {
+        messages_.push_back({Message::Role::User, std::move(text), {}});
+        messages_.push_back(reply.message);
+    }
+    return reply;
+}
+
+} // namespace qwen4
+
+src/generate.cpp
+#include "generate.h"
+
+#include <algorithm>
+#include <chrono>
+#include <stdexcept>
+#include <string>
+
+namespace qwen4 {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double ms_since(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+// Leaves the logits after the last token of prompt. False if it was cancelled.
+bool read_prompt(Engine &engine, std::span<const std::uint32_t> prompt,
+                 const std::function<bool()> &cancelled) {
+    std::size_t n = 0; // tokens read
+    while (prompt.size() - n >= kBatchMin) {
+        const std::size_t batch = std::min<std::size_t>(kBatch, prompt.size() - n);
+        n += batch;
+        engine.read_batch(prompt.first(n), batch, n == prompt.size());
+        if (cancelled()) {
+            return false;
+        }
+    }
+    while (n < prompt.size()) {
+        ++n;
+        engine.step(prompt.first(n), n < prompt.size());
+    }
+    return true;
+}
+
+} // namespace
+
+Generated generate(Engine &engine, const Tokenizer &tokenizer,
+                   std::span<const std::uint32_t> prompt, const GenerateOptions &opts) {
+    const std::size_t max_tokens = std::min(opts.max_tokens, kMaxTokens);
+    if (prompt.empty() || prompt.size() >= max_tokens) {
+        throw std::invalid_argument("a prompt of " + std::to_string(prompt.size()) +
+                                    " tokens, it can have 1 to " + std::to_string(max_tokens - 1));
+    }
+    Generated out;
+    auto start = Clock::now();
+    if (!read_prompt(engine, prompt, opts.cancelled)) {
+        out.stop = Stop::Cancelled;
+        out.prompt_ms = ms_since(start);
+        return out;
+    }
+    std::vector<std::uint32_t> seen(prompt.begin(), prompt.end());
+    const auto pick = [&] {
+        return opts.sampler != nullptr ? opts.sampler->pick(engine.logits())
+                                       : top_two(engine.logits()).id;
+    };
+    std::uint32_t token = pick();
+    out.prompt_ms = ms_since(start);
+    start = Clock::now();
+    while (true) {
+        if (tokenizer.ends_answer(token)) {
+            out.stop = Stop::End;
+            break;
+        }
+        seen.push_back(token);
+        out.tokens.push_back(token);
+        out.decode_ms = ms_since(start);
+        opts.on_token(token);
+        if (opts.cancelled()) {
+            out.stop = Stop::Cancelled;
+            break;
+        }
+        if (seen.size() == max_tokens) {
+            out.stop = Stop::Limit;
+            break;
+        }
+        const bool more = seen.size() + 1 < max_tokens;
+        if (opts.sampler != nullptr) {
+            engine.step(seen, more);
+            token = pick();
+            continue;
+        }
+        if (out.tokens.size() == 1) {
+            engine.start_picks(seen);
+        }
+        // note(johnkimec): the step after this one is queued before its token is known. if that
+        // turns out to be an end token, the queued step is of no use and stop_picks drops it.
+        token = engine.next_pick(more).top.id;
+    }
+    engine.stop_picks();
+    return out;
+}
+
+} // namespace qwen4
+
+
+Questions about the text above, each with a short answer.
+1. When did the first subway line in Seoul open?
+Answer:

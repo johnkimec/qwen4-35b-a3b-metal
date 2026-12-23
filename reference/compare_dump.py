@@ -97,7 +97,7 @@ def main() -> None:
     )
     args = ap.parse_args()
 
-    steps = sorted(int(d.name[4:]) for d in args.a.glob("step[0-9][0-9][0-9]") if d.is_dir())
+    steps = sorted(int(d.name[4:]) for d in args.a.glob("step[0-9]*") if d.is_dir())
     if args.step is not None:
         steps = [s for s in steps if s == args.step]
     if not steps:
@@ -111,7 +111,8 @@ def main() -> None:
     n_ok, fails, extra = 0, [], []
     worst_rel = 0.0
     n_gate, worst_gate = 0, 0.0
-    n_ref = sum(1 for _ in args.b.glob("step[0-9][0-9][0-9]/*.npy"))
+    # note(johnkimec): dump_llama --always leaves steps with a few inputs only. a whole step has logits.
+    n_ref = sum(1 for f in args.b.glob("step[0-9]*/*.npy") if (f.parent / "logits.npy").is_file())
     for step in steps:
         a_dir, b_dir = args.a / f"step{step:03d}", args.b / f"step{step:03d}"
         if not b_dir.is_dir():
