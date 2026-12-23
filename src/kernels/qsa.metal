@@ -200,6 +200,9 @@ inline uint part_size(uint n4) {
 // The softmax and the weighted sum of v over 32 cells for one query head. q is the head's query. k
 // and v point at the lane's first numbers of its K and V head in the first cell. row4 is a cache
 // row in float4s, and bit t of keep is set when cell t is kept. mine gets the result.
+// note(johnkimec): lane t keeps the score of cell t and works out its weight. with all 32 scores in
+// every lane each weight was worked out 32 times, and the attention of a batch of 512 tokens took
+// 1.25 times as long.
 inline void attn_chunk(device const float4* q, device const half4* k, device const half4* v,
                        uint row4, uint keep, device float4* mine, constant AttnArgs& a, uint lane) {
     constexpr uint kChunk = 32;
@@ -212,8 +215,7 @@ inline void attn_chunk(device const float4* q, device const half4* k, device con
         const half4 r = half4(q[lane + 32 * j]);
         qh[j] = float4(r);
     }
-    float s[kChunk];
-    float top = -FLT_MAX / 2;
+    float s = 0.0f;
     UNROLL for (uint t0 = 0; t0 < kChunk; t0 += 8) {
         float d[8];
         UNROLL for (uint t = 0; t < 8; ++t) {
@@ -223,10 +225,13 @@ inline void attn_chunk(device const float4* q, device const half4* k, device con
             }
         }
         UNROLL for (uint t = 0; t < 8; ++t) {
-            s[t0 + t] = simd_sum(d[t]) * a.scale;
-            top = (keep >> (t0 + t) & 1u) != 0 ? max(top, s[t0 + t]) : top;
+            const float score = simd_sum(d[t]) * a.scale;
+            s = lane == t0 + t ? score : s;
         }
     }
+    const bool kept = (keep >> lane & 1u) != 0;
+    const float top = simd_max(kept ? s : -FLT_MAX / 2);
+    const float weight = kept ? exp(s - top) : 0.0f;
 
     float sum = 0.0f;
     float4 o[kParts] = {float4(0.0f), float4(0.0f)};
@@ -238,7 +243,7 @@ inline void attn_chunk(device const float4* q, device const half4* k, device con
             }
         }
         UNROLL for (uint t = 0; t < 8; ++t) {
-            const float w = (keep >> (t0 + t) & 1u) != 0 ? exp(s[t0 + t] - top) : 0.0f;
+            const float w = simd_broadcast(weight, ushort(t0 + t));
             sum += w;
             UNROLL for (uint j = 0; j < kParts; ++j) {
                 o[j] += float4(vt[t][j]) * w;
