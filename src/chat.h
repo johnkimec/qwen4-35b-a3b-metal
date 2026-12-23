@@ -4,6 +4,7 @@
 #include "chat_format.h"
 #include "engine.h"
 #include "generate.h"
+#include "sampler.h"
 #include "tokenizer.h"
 
 #include <cstddef>
@@ -26,9 +27,10 @@ class Chat {
     // A piece of the answer, whole characters only.
     using OnText = std::function<void(std::string_view text, bool thinking)>;
 
-    // Without a system message if system is empty.
+    // Without a system message if system is empty. Without a sampler the answers are the most
+    // likely tokens.
     Chat(Engine &engine, const Tokenizer &tokenizer, const ChatFormat &format, std::string system,
-         bool thinking);
+         bool thinking, Sampler *sampler = nullptr);
 
     // The tokens of the formatted conversation if text is said next. The model can answer if they
     // are fewer than kMaxTokens.
@@ -51,6 +53,7 @@ class Chat {
     const Tokenizer &tokenizer_;
     const ChatFormat &format_;
     bool thinking_;
+    Sampler *sampler_;
     std::vector<Message> messages_;
 };
 

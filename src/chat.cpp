@@ -7,8 +7,9 @@
 namespace qwen4 {
 
 Chat::Chat(Engine &engine, const Tokenizer &tokenizer, const ChatFormat &format, std::string system,
-           bool thinking)
-    : engine_(engine), tokenizer_(tokenizer), format_(format), thinking_(thinking) {
+           bool thinking, Sampler *sampler)
+    : engine_(engine), tokenizer_(tokenizer), format_(format), thinking_(thinking),
+      sampler_(sampler) {
     if (!system.empty()) {
         messages_.push_back({Message::Role::System, std::move(system), {}});
     }
@@ -41,7 +42,8 @@ Reply Chat::say(std::string text, const OnText &on_text, const std::function<boo
     };
     engine_.reset();
     reply.generated = generate(engine_, tokenizer_, ids,
-                               {.on_token =
+                               {.sampler = sampler_,
+                                .on_token =
                                     [&](std::uint32_t id) {
                                         if (thinking && id == format_.end_of_thinking()) {
                                             add(stream.finish());

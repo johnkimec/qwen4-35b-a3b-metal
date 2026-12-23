@@ -51,7 +51,11 @@ Generated generate(Engine &engine, const Tokenizer &tokenizer,
         return out;
     }
     std::vector<std::uint32_t> seen(prompt.begin(), prompt.end());
-    std::uint32_t token = top_two(engine.logits()).id;
+    const auto pick = [&] {
+        return opts.sampler != nullptr ? opts.sampler->pick(engine.logits())
+                                       : top_two(engine.logits()).id;
+    };
+    std::uint32_t token = pick();
     out.prompt_ms = ms_since(start);
     start = Clock::now();
     while (true) {
@@ -71,12 +75,18 @@ Generated generate(Engine &engine, const Tokenizer &tokenizer,
             out.stop = Stop::Limit;
             break;
         }
+        const bool more = seen.size() + 1 < max_tokens;
+        if (opts.sampler != nullptr) {
+            engine.step(seen, more);
+            token = pick();
+            continue;
+        }
         if (out.tokens.size() == 1) {
             engine.start_picks(seen);
         }
         // note(johnkimec): the step after this one is queued before its token is known. if that
         // turns out to be an end token, the queued step is of no use and stop_picks drops it.
-        token = engine.next_pick(seen.size() + 1 < max_tokens).top.id;
+        token = engine.next_pick(more).top.id;
     }
     engine.stop_picks();
     return out;

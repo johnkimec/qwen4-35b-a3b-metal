@@ -5,7 +5,7 @@ PYTHON_DIRS := src tests background
 .PHONY: check format-check lint typecheck build format lint-fix \
 	format-check-python format-check-cpp lint-python lint-cpp release clean hf-check tiny-check \
 	router-check real-check long-check batch-check token-check \
-	chat-format-check chat-check
+	chat-format-check chat-check sampler-check
 
 check: format-check lint typecheck
 
@@ -194,6 +194,12 @@ batch-check: release $(TINY8)
 	done; done; \
 	if [ -n "$$info" ]; then echo "not judged, tokens differ from llama.cpp's:$$info"; fi; \
 	if [ -n "$$bad" ]; then echo "batch-check FAILED:$$bad"; exit 1; fi; echo "batch-check PASS"
+
+# Tokens drawn from the same logits as llama.cpp's samplers. Needs the logits of make real-check.
+sampler-check: release
+	CC=clang CXX=clang++ cmake -S reference/dump_llama -B build/dump_llama -DCMAKE_BUILD_TYPE=Release
+	cmake --build build/dump_llama --target dump_samples -j
+	$(UV) python tests/sampler.py build/release/bin/sampler build/dump_llama/dump_samples refs
 
 # The chat program in a terminal with the tiny model. Then two conversations of 3 turns with the real
 # one, against llama.cpp on the same messages and against a new engine per turn.

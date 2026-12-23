@@ -53,7 +53,7 @@ file(GLOB_RECURSE qwen4_sources CONFIGURE_DEPENDS
 
 add_library(qwen4 ${qwen4_sources})
 target_include_directories(qwen4 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(qwen4 PUBLIC metal_cpp)
+target_link_libraries(qwen4 PUBLIC metal_cpp PRIVATE "-framework Accelerate")
 # note(johnkimec): kernels compile at runtime from src/kernels/*.metal, so no Xcode metal toolchain.
 target_compile_definitions(qwen4 PUBLIC
   QWEN4_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src/kernels")

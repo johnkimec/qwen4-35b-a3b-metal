@@ -1,25 +1,31 @@
 // chat: a conversation with the model in the terminal.
 //
 //   build/release/bin/chat model.gguf [--system "You are ..."] [--no-think]
+//                          [--temp 0] [--top-p 0.95] [--seed 1]
 //
-// A line is a message, and one that ends with \ goes on in the next line. Ctrl-C stops an answer,
-// and what is there of it stays in the conversation. /help lists the commands. Input can also come
-// from a pipe, one message per line.
+// The temperature and top-p are the ones the GGUF recommends if not given, and the seed is a new
+// one each time. At temperature 0 every token is the most likely one. A line is a message, and one
+// that ends with \ goes on in the next line. Ctrl-C stops an answer, and what is there of it stays
+// in the conversation. /help lists the commands. Input can also come from a pipe, one message per
+// line.
 
 #include "chat.h"
 #include "chat_format.h"
 #include "config.h"
 #include "engine.h"
 #include "gguf.h"
+#include "sampler.h"
 #include "tokenizer.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <clocale>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <editline/readline.h>
@@ -27,9 +33,11 @@
 #include <iostream>
 #include <optional>
 #include <poll.h>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unistd.h>
 #include <utility>
 
@@ -37,7 +45,8 @@ namespace {
 
 using namespace qwen4;
 
-constexpr const char *kUsage = "usage: chat model.gguf [--system \"text\"] [--no-think]\n";
+constexpr const char *kUsage = "usage: chat model.gguf [--system \"text\"] [--no-think]\n"
+                               "            [--temp 0 or more] [--top-p 0 to 1] [--seed number]\n";
 constexpr const char *kHelp = "/new    start over\n"
                               "/think  turn thinking on or off\n"
                               "/quit   leave, as Ctrl-D does\n"
@@ -48,7 +57,18 @@ struct Options {
     std::string model;
     std::string system;
     bool thinking = true;
+    std::optional<float> temperature;
+    std::optional<float> top_p;
+    std::optional<std::uint32_t> seed;
 };
+
+// False if s is not all one number.
+template <typename T> bool read(std::string_view s, std::optional<T> &to) {
+    T n{};
+    const auto [end, err] = std::from_chars(s.data(), s.data() + s.size(), n);
+    to = n;
+    return err == std::errc{} && end == s.data() + s.size();
+}
 
 // nullopt if the arguments are wrong.
 std::optional<Options> parse_options(std::span<char *const> args) {
@@ -57,11 +77,29 @@ std::optional<Options> parse_options(std::span<char *const> args) {
         const std::string_view a = args[i];
         if (a == "--no-think") {
             o.thinking = false;
-        } else if (a == "--system" && i + 1 < args.size()) {
-            o.system = args[++i];
-        } else if (!a.starts_with('-') && o.model.empty()) {
+            continue;
+        }
+        if (!a.starts_with('-') && o.model.empty()) {
             o.model = a;
+            continue;
+        }
+        if (++i == args.size()) {
+            return std::nullopt;
+        }
+        const std::string_view value = args[i];
+        bool ok = true;
+        if (a == "--system") {
+            o.system = value;
+        } else if (a == "--temp") {
+            ok = read(value, o.temperature) && o.temperature.value_or(-1) >= 0;
+        } else if (a == "--top-p") {
+            ok = read(value, o.top_p) && o.top_p.value_or(0) > 0 && o.top_p.value_or(0) <= 1;
+        } else if (a == "--seed") {
+            ok = read(value, o.seed);
         } else {
+            ok = false;
+        }
+        if (!ok) {
             return std::nullopt;
         }
     }
@@ -250,6 +288,19 @@ void loop(Chat &chat, bool terminal) {
     }
 }
 
+// What the command line asks for, else what the GGUF recommends. The keys are the ones that
+// common_init_sampler_from_model in llama.cpp's common/common.cpp reads.
+Sampling sampling_of(const Options &opts, const gguf::File &f) {
+    const auto recommended = [&f](const char *key) {
+        return static_cast<float>(f.get_float(key).value_or(1));
+    };
+    return {
+        .temperature = opts.temperature.value_or(recommended("general.sampling.temp")),
+        .top_p = opts.top_p.value_or(recommended("general.sampling.top_p")),
+        .seed = opts.seed ? *opts.seed : std::random_device{}(),
+    };
+}
+
 int run(std::span<char *const> args) {
     const std::optional<Options> opts = parse_options(args);
     if (!opts) {
@@ -260,15 +311,28 @@ int run(std::span<char *const> args) {
     const gguf::Model f = gguf::Model::open(opts->model);
     const Tokenizer tokenizer(f.meta());
     const ChatFormat format(f.meta(), tokenizer);
-    Engine engine(f, read_config(f.meta()), {});
+    const Sampling sampling = sampling_of(*opts, f.meta());
+    const bool sampled = sampling.temperature > 0;
+    std::optional<Sampler> sampler;
+    if (sampled) {
+        sampler.emplace(sampling);
+    }
+    EngineOptions engine_options;
+    engine_options.picks = !sampled;
+    Engine engine(f, read_config(f.meta()), engine_options);
     const std::chrono::duration<double> load_s = std::chrono::steady_clock::now() - start;
 
     // note(johnkimec): libedit reads UTF-8 only if the locale says so.
     std::setlocale(LC_CTYPE, "UTF-8");
     catch_interrupt();
-    Chat chat(engine, tokenizer, format, opts->system, opts->thinking);
-    std::printf("Loaded in %.1f s. Thinking is %s. /help lists the commands.\n", load_s.count(),
-                chat.thinking() ? "on" : "off");
+    Chat chat(engine, tokenizer, format, opts->system, opts->thinking,
+              sampler ? &*sampler : nullptr);
+    std::printf("Loaded in %.1f s. Thinking is %s, temperature %g", load_s.count(),
+                chat.thinking() ? "on" : "off", sampling.temperature);
+    if (sampled) {
+        std::printf(", top-p %g, seed %u", sampling.top_p, sampling.seed);
+    }
+    std::printf(". /help lists the commands.\n");
     loop(chat, isatty(STDIN_FILENO) != 0 && isatty(STDOUT_FILENO) != 0);
     return 0;
 }

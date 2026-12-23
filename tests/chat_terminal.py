@@ -4,7 +4,8 @@ uv run python tests/chat_terminal.py model.gguf build/release/bin/chat build/dum
 
 Meant for the tiny model, whose answers are random words that go on until they are stopped. Checks
 that Ctrl-C ends an answer but not the program, that the commands work, that a long line of Korean
-arrives whole, that a conversation at the limit ends in a message, and that all output is UTF-8.
+arrives whole, that a conversation at the limit ends in a message, that all output is UTF-8, and
+that the temperature and the seed do what they say.
 llama.cpp's program counts the tokens that a message should have.
 """
 
@@ -91,6 +92,15 @@ def llama_count(program: str, model: str, message: str) -> int:
         return len(out.read_text().splitlines()[1].split()) - 1
 
 
+def piped(chat: str, model: str, message: str, *options: str) -> str:
+    """What the program prints for one message from a pipe, after its first line."""
+    done = subprocess.run(
+        [chat, model, *options], input=message.encode(), capture_output=True, check=True
+    )
+    # Throws if a character was cut. The last line has the speed.
+    return "\n".join(done.stdout.decode().splitlines()[1:-1])
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("model")
@@ -98,7 +108,7 @@ def main() -> None:
     ap.add_argument("llama", help="build/dump_llama/dump_chat")
     args = ap.parse_args()
 
-    t = Terminal(args.chat, args.model)
+    t = Terminal(args.chat, args.model, "--temp", "0")
     t.say("Hello")
     t.read_for(1)  # random words
     t.send(CTRL_C)
@@ -151,16 +161,21 @@ def main() -> None:
     t.say("/quit")
     check(t.exit_code() == 0, "/quit ends the program")
 
-    t = Terminal(args.chat, args.model)
+    t = Terminal(args.chat, args.model, "--temp", "0")
+    t.read_until("temperature 0")
     t.read_until("> ")
     t.send(CTRL_D)
     check(t.exit_code() == 0, "Ctrl-D too")
 
-    piped = subprocess.run(
-        [args.chat, args.model], input=("안녕\n" * 3).encode(), capture_output=True, check=True
-    )
-    text = piped.stdout.decode()  # throws if a character was cut
-    check("\033" not in text and "\ufffd" not in text[:200], "piped output is plain UTF-8")
+    # So long that about 90 tokens are left for the answer.
+    message = "안녕 " * 1940
+    greedy = piped(args.chat, args.model, message, "--temp", "0")
+    check("\033" not in greedy and len(greedy) > 100, "piped output is plain UTF-8")
+    nearly = piped(args.chat, args.model, message, "--temp", "1e-6", "--seed", "1")
+    check(greedy == nearly, "temperature 0.000001 gives the tokens of temperature 0")
+    drawn = [piped(args.chat, args.model, message, "--seed", seed) for seed in ("1", "1", "2")]
+    check(drawn[0] == drawn[1], "the same seed gives the same answer")
+    check(greedy != drawn[0] != drawn[2], "another seed another one")
     print("chat-terminal-check PASS")
 
 
