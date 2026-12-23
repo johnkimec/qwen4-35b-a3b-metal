@@ -1754,9 +1754,36 @@ class BatchEncoder {
         }
         const auto &qsa = std::get<QsaLayer>(layer);
         attn_blend(qsa.w);
-        qsa_block(qsa.qw, qsa.qb);
+        qsa_keys(qsa.qw, qsa.qb);
+        qsa_attention(qsa.qw, qsa.qb);
         end(qsa.w);
     }
+
+    // The last layer. Only the LM head reads its output, and only the prompt's last token's. So
+    // every token leaves its keys and values in the caches. The rest runs for the batch's last
+    // token alone if output is set, and not at all otherwise.
+    // note(johnkimec): llama.cpp drops the other tokens too (inp_out_ids in qwen4exp.cpp), but
+    // only after the attention.
+    // note(johnkimec): only for a QSA layer, as in the real and the tiny model. a DeltaNet layer
+    // needs every token for its state.
+    void last_layer(const Layer &layer, bool output) {
+        const auto *qsa = std::get_if<QsaLayer>(&layer);
+        if (qsa == nullptr) {
+            this->layer(layer);
+            return;
+        }
+        attn_blend(qsa->w);
+        qsa_keys(qsa->qw, qsa->qb);
+        if (!output) {
+            return;
+        }
+        keep_last_token();
+        qsa_attention(qsa->qw, qsa->qb);
+        end(qsa->w);
+    }
+
+    // The row of b.streams that holds the last token's output.
+    [[nodiscard]] std::uint32_t last_row() const { return n_ - 1; }
 
     // PLE before layer 1. Leaves the streams in b.ple_streams, which layer 1 reads.
     void ple(const Ple &e) {
@@ -2017,14 +2044,41 @@ class BatchEncoder {
         run(p_.indexer_store_pool_batch, b_.idx_rope, cache.idx_cache, n_blocks * kIdxDim);
     }
 
-    // encode_qsa, from b.mixed to b.block_out.
-    void qsa_block(const QsaWeights &w, const QsaBuffers &cache) {
+    // Moves what the rest of a layer reads, after the keys and values, from the last token's row to
+    // row 0. From here on the batch is that one token.
+    void keep_last_token() {
+        const std::uint32_t from = last_row();
+        const auto move = [&](MTL::Buffer *b, std::uint32_t n) {
+            const EltArgs args{n, 1.0F};
+            enc_.setComputePipelineState(p_.scale);
+            enc_.setBuffer(b, std::size_t{from} * n * sizeof(float), 0);
+            enc_.setBuffer(b, 0, 1);
+            enc_.setBytes(&args, sizeof(args), 2);
+            dispatch_elementwise(enc_, n);
+        };
+        move(b_.mixed, kEmbd);
+        move(b_.low, kLowRank + kStreams);
+        move(streams_, kHc);
+        t_.pos += from;
+        n_ = 1;
+    }
+
+    // The first half of encode_qsa, from b.mixed to every token's row of the caches.
+    void qsa_keys(const QsaWeights &w, const QsaBuffers &cache) {
         enc_.group("attention");
         indexer_keys(w, cache);
-
-        matmul(*w.q, b_.mixed, b_.q_full);
         matmul(*w.k, b_.mixed, b_.k);
         matmul(*w.v, b_.mixed, b_.kv_v);
+        norm_mul(*w.k_norm, b_.k, b_.k, {.per_row = kKvHeads, .dim = kAttnDim}, n_);
+        rope(b_.k, b_.k_rope, kKv, kAttnDim, {.n = n_, .pos_step = 1});
+        encode_store(enc_, p_, b_.k_rope, cache.k_cache, t_.pos * kKv, n_ * kKv);
+        encode_store(enc_, p_, b_.kv_v, cache.v_cache, t_.pos * kKv, n_ * kKv);
+    }
+
+    // The second half, from b.mixed and the caches to b.block_out.
+    void qsa_attention(const QsaWeights &w, const QsaBuffers &cache) {
+        enc_.group("attention");
+        matmul(*w.q, b_.mixed, b_.q_full);
         const SplitArgs split_args{n_ * kQHeads, kAttnDim};
         enc_.setComputePipelineState(p_.split_q_gate);
         enc_.setBuffer(b_.q_full, 0, 0);
@@ -2033,13 +2087,8 @@ class BatchEncoder {
         enc_.setBytes(&split_args, sizeof(split_args), 3);
         dispatch_elementwise(enc_, n_ * kAttnOut);
         norm_mul(*w.q_norm, b_.q, b_.q, {.per_row = kQHeads, .dim = kAttnDim}, n_);
-        norm_mul(*w.k_norm, b_.k, b_.k, {.per_row = kKvHeads, .dim = kAttnDim}, n_);
         rope(b_.q, b_.q_rope, kAttnOut, kAttnDim, {.n = n_, .pos_step = 1});
-        rope(b_.k, b_.k_rope, kKv, kAttnDim, {.n = n_, .pos_step = 1});
 
-        // Every token's row of the caches first, then all queries.
-        encode_store(enc_, p_, b_.k_rope, cache.k_cache, t_.pos * kKv, n_ * kKv);
-        encode_store(enc_, p_, b_.kv_v, cache.v_cache, t_.pos * kKv, n_ * kKv);
         const std::uint32_t n_cells = active_cells(t_.pos + n_);
         const AttnArgs attn_args{kQHeads, kKvHeads, kAttnDim, n_cells,
                                  1.0F / std::sqrt(static_cast<float>(kAttnDim))};
@@ -2851,6 +2900,7 @@ int run_bringup(int argc, char **argv) {
     while (batch && ref.prompt.size() - first >= kBatchMin) {
         const std::size_t left = ref.prompt.size() - first;
         const std::size_t n = std::min<std::size_t>(kBatch, left);
+        const bool last = n == left;
         const auto pos = static_cast<std::uint32_t>(first);
         std::memcpy(batch->tokens->contents(), &tokens[first], n * sizeof(std::uint32_t));
         for (std::size_t t = 0; t < n; ++t) {
@@ -2867,15 +2917,18 @@ int run_bringup(int argc, char **argv) {
             if (i == kPleLayer) {
                 b.ple(ple);
             }
-            b.layer(layers[i]);
+            if (i + 1 < n_layers) {
+                b.layer(layers[i]);
+            } else {
+                b.last_layer(layers[i], last);
+            }
         }
         first += n;
-        const bool last = first == ref.prompt.size();
         if (last) {
             // The last token's streams to where the one-token path has them.
             const EltArgs copy_args{kHc, 1.0F};
             enc.setComputePipelineState(p.scale);
-            enc.setBuffer(batch->streams, (n - 1) * kHc * sizeof(float), 0);
+            enc.setBuffer(batch->streams, std::size_t{b.last_row()} * kHc * sizeof(float), 0);
             enc.setBuffer(last_streams, 0, 1);
             enc.setBytes(&copy_args, sizeof(copy_args), 2);
             dispatch_elementwise(enc, kHc);
