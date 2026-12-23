@@ -4,7 +4,7 @@ uv run python tests/chat_terminal.py model.gguf build/release/bin/chat build/dum
 
 Meant for the tiny model, whose answers are random words that go on until they are stopped. Checks
 that Ctrl-C ends an answer but not the program, that the commands work, that a long line of Korean
-arrives whole, that a conversation at the limit ends in a message, that all output is UTF-8, and
+and a paste of many lines arrive whole, that a conversation at the limit ends in a message, that all output is UTF-8, and
 that the temperature and the seed do what they say.
 llama.cpp's program counts the tokens that a message should have.
 """
@@ -23,6 +23,7 @@ from pathlib import Path
 
 LIMIT = 2047
 CTRL_C, CTRL_D = b"\x03", b"\x04"
+PASTE_START, PASTE_END = b"\x1b[200~", b"\x1b[201~"  # bracketed paste
 
 
 class Terminal:
@@ -30,6 +31,7 @@ class Terminal:
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.execv(command[0], command)
+        os.set_blocking(self.fd, False)
         self.seen = b""
 
     def read_until(self, pattern: str, seconds: float = 30) -> str:
@@ -54,11 +56,19 @@ class Terminal:
 
     def send(self, what: str | bytes) -> None:
         data = what if isinstance(what, bytes) else what.encode() + b"\n"
-        # note(johnkimec): in small pieces, reading in between. a terminal holds about 1 KB each
+        # note(johnkimec): reading all the time, as a real terminal does. it holds about 1 KB each
         # way, and the program waits when nobody reads its echo.
         while data:
-            data = data[os.write(self.fd, data[:256]) :]
-            self.read_for(0.01)
+            can_read, can_write, _ = select.select([self.fd], [self.fd], [], 30)
+            if can_read:
+                self.seen += os.read(self.fd, 65536)
+            elif can_write:
+                try:
+                    data = data[os.write(self.fd, data[:64]) :]
+                except BlockingIOError:  # less than 64 bytes of room
+                    time.sleep(0.001)
+            else:
+                sys.exit("chat-terminal-check FAILED: it does not read its input")
 
     def read_for(self, seconds: float) -> None:
         end = time.monotonic() + seconds
@@ -67,6 +77,7 @@ class Terminal:
                 self.seen += os.read(self.fd, 65536)
 
     def exit_code(self) -> int:
+        os.set_blocking(self.fd, True)
         while True:
             try:
                 if not os.read(self.fd, 65536):
@@ -80,6 +91,12 @@ def check(ok: bool, what: str) -> None:
     if not ok:
         sys.exit(f"chat-terminal-check FAILED: {what}")
     print(f"ok  {what}")
+
+
+def not_sent(t: Terminal) -> int:
+    """The tokens of the conversation with the message that was too long for it."""
+    found = re.search(r"has (\d+) tokens", t.read_until(r"\[Not sent.*?\]"))
+    return int(found[1]) if found else 0
 
 
 def llama_count(program: str, model: str, message: str) -> int:
@@ -138,11 +155,32 @@ def main() -> None:
     # note(johnkimec): 7200 characters, 17 KB. a plain terminal line would stop at 1024 bytes.
     korean = "안녕 세계 " * 1200
     t.say(korean)
-    end = t.read_until(r"\[Not sent.*?\]")
-    found = re.search(r"has (\d+) tokens", end)
     want = llama_count(args.llama, args.model, korean)
-    check(found is not None and int(found[1]) == want, f"a line of 7200 characters, {want} tokens")
+    check(not_sent(t) == want, f"a line of 7200 characters, {want} tokens")
 
+    # 400 lines in one paste, with a word typed before and after it.
+    lines = [f"{i}. 한국어 줄\tx = a[{i}]; 🎉" for i in range(400)]
+    want = llama_count(args.llama, args.model, "Look: " + "\n".join(lines) + "\n\n!")
+    t.read_until("> ")
+    t.send(b"Look: " + PASTE_START[:3])
+    t.send(PASTE_START[3:] + "\r".join(lines).encode() + b"\r\r" + PASTE_END)
+    # Deleting back to a line break must not send it, nor must an arrow key.
+    t.send(b"x\x7f\x1b[D\x1b[C!\n")
+    check(not_sent(t) == want, f"a paste of 402 lines is one message, {want} tokens")
+    t.read_until("> ")
+    t.send(b"\x1b[A\n")  # arrow up
+    check(not_sent(t) == want, "the same out of the history")
+    t.read_until("> ")
+    t.send(PASTE_START + b"a\rb\r" + CTRL_C)
+    t.say("Hello")
+    t.read_for(0.5)
+    t.send(PASTE_START + b"c\nd\n" + PASTE_END)  # while it answers
+    t.send(CTRL_C)
+    end = t.read_until(r"\[(\d+) of 2047 tokens used.*\]")
+    check("Stopped" in end, "Ctrl-C drops half a paste")
+
+    t.say("/new")
+    t.read_until(r"\[New conversation\]")
     t.say("one two \\")
     t.send("three")
     end = t.read_until(r"\[(\d+) of 2047 tokens used.*\]", 60)

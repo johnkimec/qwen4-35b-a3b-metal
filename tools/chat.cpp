@@ -5,9 +5,9 @@
 //
 // The temperature, top-k and top-p are the ones the GGUF recommends if not given, and the seed is a
 // new one each time. At temperature 0 every token is the most likely one. A line is a message, and
-// one that ends with \ goes on in the next line. Ctrl-C stops an answer, and what is there of it
-// stays in the conversation. /help lists the commands. Input can also come from a pipe, one message
-// per line.
+// one that ends with \ goes on in the next line. A paste of several lines is part of one message.
+// Ctrl-C stops an answer, and what is there of it stays in the conversation. /help lists the
+// commands. Input can also come from a pipe, one message per line.
 
 #include "chat.h"
 #include "chat_format.h"
@@ -16,11 +16,12 @@
 #include "gguf.h"
 #include "sampler.h"
 #include "tokenizer.h"
+#include "unicode.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
-#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <clocale>
@@ -49,11 +50,13 @@ constexpr const char *kUsage =
     "usage: chat model.gguf [--system \"text\"] [--no-think]\n"
     "            [--temp 0 or more] [--top-k tokens, 0 for all] [--top-p 0 to 1]\n"
     "            [--seed number]\n";
-constexpr const char *kHelp = "/new    start over\n"
-                              "/think  turn thinking on or off\n"
-                              "/quit   leave, as Ctrl-D does\n"
-                              "Ctrl-C  stop the answer\n"
-                              "A line that ends with \\ goes on in the next one.\n";
+constexpr const char *kHelp =
+    "/new    start over\n"
+    "/think  turn thinking on or off\n"
+    "/quit   leave, as Ctrl-D does\n"
+    "Ctrl-C  stop the answer\n"
+    "A line that ends with \\ goes on in the next one. A paste of several lines is one\n"
+    "message, and shows its line breaks as \u240a.\n";
 
 struct Options {
     std::string model;
@@ -125,12 +128,33 @@ void catch_interrupt() {
     sigaction(SIGINT, &action, nullptr);
 }
 
-// Reads lines, with editing and history in a terminal.
+void replace_all(std::string &s, std::string_view from, std::string_view to) {
+    for (std::size_t at = 0; (at = s.find(from, at)) != std::string::npos; at += to.size()) {
+        s.replace(at, from.size(), to);
+    }
+}
+
+// Reads lines, with editing and history in a terminal, where a paste of several lines is part of
+// one line.
 // note(johnkimec): libedit, which macOS brings along. a plain read of a terminal line stops at 1024
 // bytes on macOS, about 340 Korean characters.
 class Lines {
   public:
-    explicit Lines(bool terminal) : terminal_(terminal) {}
+    explicit Lines(bool terminal) : terminal_(terminal) {
+        if (terminal_) {
+            rl_getc_function = next_char;
+            std::printf("\033[?2004h"); // the terminal marks where a paste starts and ends
+        }
+    }
+    ~Lines() {
+        if (terminal_) {
+            std::printf("\033[?2004l");
+        }
+    }
+    Lines(const Lines &) = delete;
+    Lines &operator=(const Lines &) = delete;
+    Lines(Lines &&) = delete;
+    Lines &operator=(Lines &&) = delete;
 
     // Nothing at the end of the input. Ctrl-C empties the line.
     std::optional<std::string> next(const char *prompt) {
@@ -141,26 +165,116 @@ class Lines {
         done_ = false;
         line_.reset();
         interrupted = false;
+        std::fflush(stdout);
         rl_callback_handler_install(prompt, take);
         while (!done_) {
-            pollfd in{.fd = STDIN_FILENO, .events = POLLIN, .revents = 0};
-            if (poll(&in, 1, -1) > 0) {
-                rl_callback_read_char();
-            } else if (errno != EINTR) {
-                break;
-            } else if (interrupted.exchange(false)) {
+            if (interrupted.exchange(false)) {
+                typed_.clear();
                 rl_callback_handler_remove();
                 std::puts("");
                 rl_callback_handler_install(prompt, take);
+            } else if (typed_.empty() && !read_more()) {
+                if (!interrupted) {
+                    break;
+                }
+            } else if (paste_starts()) {
+                paste();
+            } else if (static_cast<unsigned char>(typed_[0]) >= 0x80) {
+                insert_typed();
+            } else {
+                rl_callback_read_char();
             }
         }
         if (line_ && !line_->empty()) {
             add_history(line_->c_str());
+            replace_all(*line_, kLineBreak, "\n");
         }
         return std::exchange(line_, std::nullopt);
     }
 
   private:
+    static constexpr std::string_view kPasteStart = "\033[200~";
+    static constexpr std::string_view kPasteEnd = "\033[201~";
+    // note(johnkimec): U+240A stands for a line break while the line is edited. libedit takes a
+    // line that ends with a real one as finished after any key, so deleting back to one would send
+    // the message.
+    static constexpr std::string_view kLineBreak = "\u240a";
+
+    // Waits for input and adds it to typed_. False at its end and after Ctrl-C.
+    static bool read_more() {
+        pollfd in{.fd = STDIN_FILENO, .events = POLLIN, .revents = 0};
+        std::array<char, 4096> bytes{};
+        if (interrupted || poll(&in, 1, -1) <= 0) {
+            return false;
+        }
+        const ssize_t n = ::read(STDIN_FILENO, bytes.data(), bytes.size());
+        if (n <= 0) {
+            return false;
+        }
+        typed_.append(bytes.data(), static_cast<std::size_t>(n));
+        return true;
+    }
+
+    // libedit gets its keys here. EOF at the end of the input.
+    static int next_char(std::FILE * /*in*/) {
+        if (typed_.empty() && !read_more()) {
+            return EOF;
+        }
+        const char c = typed_[0];
+        typed_.erase(0, 1);
+        return static_cast<unsigned char>(c);
+    }
+
+    // Puts the characters at the front of typed_ that are not ASCII into the line.
+    // note(johnkimec): next_char cannot hand them to libedit, which cuts what it gets to one byte.
+    static void insert_typed() {
+        std::size_t end = 0;
+        while (end < typed_.size() && static_cast<unsigned char>(typed_[end]) >= 0x80) {
+            const std::size_t bytes = utf8_char(std::string_view(typed_).substr(end)).bytes;
+            if (bytes == 0) {
+                break;
+            }
+            end += bytes;
+        }
+        if (end > 0) {
+            insert(typed_.substr(0, end));
+            typed_.erase(0, end);
+        } else if (typed_.size() >= 4 || !read_more()) {
+            typed_.erase(0, 1); // no UTF-8, or its rest does not come
+        }
+    }
+
+    static void insert(const std::string &text) {
+        rl_insert_text(text.c_str());
+        rl_redisplay();
+    }
+
+    static bool paste_starts() {
+        // The mark may come in two pieces. Esc alone is a key.
+        pollfd in{.fd = STDIN_FILENO, .events = POLLIN, .revents = 0};
+        while (typed_.size() < kPasteStart.size() && kPasteStart.starts_with(typed_) &&
+               poll(&in, 1, 20) > 0 && read_more()) {
+        }
+        return typed_.starts_with(kPasteStart);
+    }
+
+    // Puts the paste at the front of typed_ into the line.
+    static void paste() {
+        std::size_t end = 0;
+        while ((end = typed_.find(kPasteEnd)) == std::string::npos) {
+            if (!read_more()) {
+                typed_.clear();
+                return;
+            }
+        }
+        std::string text = typed_.substr(kPasteStart.size(), end - kPasteStart.size());
+        typed_.erase(0, end + kPasteEnd.size());
+        replace_all(text, "\r\n", "\n");
+        replace_all(text, "\r", "\n"); // what a terminal sends for a line break
+        replace_all(text, "\n", kLineBreak);
+        insert(text);
+    }
+
     // libedit calls it with each finished line, or with nullptr at the end of the input.
     static void take(char *line) {
         rl_callback_handler_remove();
@@ -173,6 +287,7 @@ class Lines {
 
     static inline bool done_ = false;
     static inline std::optional<std::string> line_;
+    static inline std::string typed_; // read, but not yet in the line
     bool terminal_;
 };
 
