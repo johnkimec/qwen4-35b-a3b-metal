@@ -194,31 +194,64 @@ kernel void moe_combine_batch(device const float* down [[buffer(0)]],
     ffn_out[i] = sum + shexp[i];
 }
 
-// Same layout as OrderArgs in tools/bringup.cpp.
-struct OrderArgs {
-    uint n;       // choices
-    uint max_run; // most choices per run
+// Same layout as TileArgs in tools/bringup.cpp.
+struct TileArgs {
+    uint n_experts; // at most 256
+    uint max_tile;  // most choices per tile
+    uint stride;    // places per expert in order, the most choices one expert can get
 };
 
-// The expert choices of a batch (tokens x 8 slots) put in order of expert, so that
-// q4k_experts_batch can take tokens with the same expert together. order[r] is the choice at place
-// r, token x 8 + slot. run[r] is how many choices from place r on form one run of at most max_run
-// with the same expert, or 0 if r is not the start of a run. One thread per choice.
-kernel void expert_order(device const uint* ids  [[buffer(0)]],
-                         device uint* order      [[buffer(1)]],
-                         device uint* run        [[buffer(2)]],
-                         constant OrderArgs& a   [[buffer(3)]],
-                         uint i [[thread_position_in_grid]]) {
-    const uint mine = ids[i];
-    uint place = 0;  // choices that come before this one
-    uint before = 0; // of them with the same expert
-    uint same = 0;   // all with the same expert
-    for (uint j = 0; j < a.n; ++j) {
-        const uint other = ids[j];
-        same += other == mine;
-        before += other == mine && j < i;
-        place += other < mine || (other == mine && j < i);
+// The expert choices of a batch (tokens x 8 slots) put together by expert, for q4k_experts_batch.
+// Choice c is token x 8 + slot. Expert e's choices go to order[e x stride] and on, count[e] of
+// them. count must be 0 before. One thread per choice.
+// note(johnkimec): the threads of one expert take their places in any order. that decides which
+// choices share a tile, not what any of them gets.
+kernel void expert_order(device const uint* ids    [[buffer(0)]],
+                         device uint* order        [[buffer(1)]],
+                         device atomic_uint* count [[buffer(2)]],
+                         constant TileArgs& a      [[buffer(3)]],
+                         uint c [[thread_position_in_grid]]) {
+    const uint e = ids[c];
+    const uint place = atomic_fetch_add_explicit(&count[e], 1u, memory_order_relaxed);
+    order[e * a.stride + place] = c;
+}
+
+// Cuts each expert's choices into tiles of at most max_tile. tiles[0] is how many there are, then 3
+// numbers for each, the expert, its first place in order and its choices. Sets count back to 0 for
+// the next layer. One threadgroup of 256 threads, one per expert.
+// note(johnkimec): follows the tile list of kernel_mul_mm_id_map0 (mul_mm.metal in ggml-metal).
+// that one counts in one threadgroup, without atomics.
+kernel void expert_tiles(device uint* count   [[buffer(0)]],
+                         device uint* tiles   [[buffer(1)]],
+                         constant TileArgs& a [[buffer(2)]],
+                         uint e    [[thread_index_in_threadgroup]],
+                         uint sg   [[simdgroup_index_in_threadgroup]],
+                         uint n_sg [[simdgroups_per_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint sums[32]; // tiles per SIMD group
+    const uint n = e < a.n_experts ? count[e] : 0;
+    const uint mine = (n + a.max_tile - 1) / a.max_tile;
+    uint at = simd_prefix_exclusive_sum(mine);
+    const uint sum = simd_sum(mine);
+    if (lane == 0) {
+        sums[sg] = sum;
     }
-    order[place] = i;
-    run[place] = before % a.max_run == 0 ? min(same - before, a.max_run) : 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint total = 0;
+    for (uint s = 0; s < n_sg; ++s) {
+        at += s < sg ? sums[s] : 0;
+        total += sums[s];
+    }
+    if (e == 0) {
+        tiles[0] = total;
+    }
+    for (uint k = 0; k < n; k += a.max_tile) {
+        tiles[1 + 3 * at] = e;
+        tiles[2 + 3 * at] = e * a.stride + k;
+        tiles[3 + 3 * at] = min(n - k, a.max_tile);
+        ++at;
+    }
+    if (e < a.n_experts) {
+        count[e] = 0;
+    }
 }

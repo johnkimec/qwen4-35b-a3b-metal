@@ -149,7 +149,7 @@ constexpr std::uint32_t kBatchStep = 32; // tokens per matmul threadgroup
 // note(johnkimec): a batch of 4 takes as long as 4 tokens one at a time, about 100 ms as the first
 // of a prompt, and one of 5 or more is faster.
 constexpr std::uint32_t kBatchMin = 5;
-constexpr std::uint32_t kMaxRun = 32; // most choices of one expert in a run, see q4k_matvec.metal
+constexpr std::uint32_t kMaxTile = 32; // most choices of one expert in a tile, see q4k_matvec.metal
 // note(johnkimec): only the last batch of a prompt is smaller. so every batch starts at a multiple
 // of kBatch, where an indexer block and a step of cells start. all its tokens get the active cells
 // of its last one. for the earlier tokens the cells after their own add nothing, see
@@ -164,8 +164,10 @@ constexpr std::uint32_t kEltThreads = 256;
 constexpr std::uint32_t kSimdGroups = 4; // per matvec threadgroup
 constexpr std::uint32_t kSimdWidth = 32;
 constexpr std::uint32_t kMatmulGroups = 8; // SIMD groups per matmul threadgroup
-constexpr std::uint32_t kExpertRows = 4;   // rows of an expert per set, R in q4k_matvec_id
-constexpr std::uint32_t kAttnChunk = 32;   // cells per SIMD group in qsa_attn
+constexpr std::uint32_t kTileRows = 64;    // rows of an expert per threadgroup, q4k_experts_batch
+static_assert(kExpertFf % kTileRows == 0 && kEmbd % kTileRows == 0);
+constexpr std::uint32_t kExpertRows = 4; // rows of an expert per set, R in q4k_matvec_id
+constexpr std::uint32_t kAttnChunk = 32; // cells per SIMD group in qsa_attn
 // Floats one of them leaves for qsa_attn_merge, a head's weighted sum of v, then its max and sum.
 constexpr std::uint32_t kAttnPart = kAttnDim + 4;
 
@@ -348,10 +350,11 @@ struct OutGateBatchArgs {
     std::uint32_t z_stride;
 };
 
-// Same layout as OrderArgs in ffn.metal.
-struct OrderArgs {
-    std::uint32_t n;
-    std::uint32_t max_run;
+// Same layout as TileArgs in ffn.metal.
+struct TileArgs {
+    std::uint32_t n_experts;
+    std::uint32_t max_tile;
+    std::uint32_t stride;
 };
 
 // Same layout as ExpertBatchArgs in q4k_matvec.metal.
@@ -571,6 +574,7 @@ struct Pipelines {
     MTL::ComputePipelineState *shexp_gate_batch;
     MTL::ComputePipelineState *moe_router_batch;
     MTL::ComputePipelineState *expert_order;
+    MTL::ComputePipelineState *expert_tiles;
     MTL::ComputePipelineState *experts_batch;
     MTL::ComputePipelineState *moe_combine_batch;
     MTL::ComputePipelineState *ple_gate_batch;
@@ -1621,8 +1625,9 @@ struct BatchBuffers {
     MTL::Buffer *router_probs;
     MTL::Buffer *expert_ids;
     MTL::Buffer *expert_w;
-    MTL::Buffer *order; // the expert choices in order of expert
-    MTL::Buffer *run;   // the runs of equal experts in it
+    MTL::Buffer *order; // each expert's choices, kBatch places per expert
+    MTL::Buffer *count; // choices per expert
+    MTL::Buffer *tiles; // the tiles of equal experts in order, see expert_tiles
     MTL::Buffer *exp_gate;
     MTL::Buffer *exp_up;
     MTL::Buffer *exp_swiglu;
@@ -1684,8 +1689,9 @@ BatchBuffers batch_buffers(const NewFloats &floats, std::uint32_t n_experts) {
         .router_probs = batch(n_experts),
         .expert_ids = batch(kExpertsUsed),
         .expert_w = batch((2 * kExpertsUsed) + 2),
-        .order = batch(kExpertsUsed),
-        .run = batch(kExpertsUsed),
+        .order = batch(n_experts),
+        .count = floats(n_experts),
+        .tiles = floats(1 + (3 * (kBatch * kExpertsUsed / kMaxTile + n_experts))),
         .exp_gate = batch(kExpertsUsed * kExpertFf),
         .exp_up = batch(kExpertsUsed * kExpertFf),
         .exp_swiglu = batch(kExpertsUsed * kExpertFf),
@@ -2035,20 +2041,23 @@ class BatchEncoder {
         weights_.bind(enc_, w, 0);
         enc_.setBuffer(x, 0, 1);
         enc_.setBuffer(y, 0, 2);
-        enc_.setBuffer(b_.expert_ids, 0, 3);
-        enc_.setBuffer(b_.order, 0, 4);
-        enc_.setBuffer(b_.run, 0, 5);
-        enc_.setBytes(&args, sizeof(args), 6);
-        enc_.dispatchThreadgroups(
-            MTL::Size(args.n_rows / kSimdWidth, NS::UInteger{n_} * kExpertsUsed, 1),
-            MTL::Size(kSimdWidth, 1, 1));
+        enc_.setBuffer(b_.order, 0, 3);
+        enc_.setBuffer(b_.tiles, 0, 4);
+        enc_.setBytes(&args, sizeof(args), 5);
+        // The most tiles there can be. A full one takes kMaxTile choices, and each expert can have
+        // one that is not full.
+        const std::uint32_t n_choices = n_ * kExpertsUsed;
+        const std::uint32_t most_tiles =
+            std::min(n_choices, (n_choices / kMaxTile) + static_cast<std::uint32_t>(w.ne[2]));
+        enc_.dispatchThreadgroups(MTL::Size(args.n_rows / kTileRows, most_tiles, 1),
+                                  MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
     }
 
     // encode_layer_end.
     void end(const LayerWeights &w) {
         const auto n_experts = static_cast<std::uint32_t>(w.router->ne[1]);
         const RouterArgs router_args{n_experts, kExpertsUsed, kMinWeightSum};
-        const OrderArgs order_args{n_ * kExpertsUsed, kMaxRun};
+        const TileArgs tile_args{n_experts, kMaxTile, kBatch};
         const EltArgs shexp_args{kEmbd, 0.0F};
         const CombineArgs combine_args{kEmbd, kExpertsUsed};
         post(streams_, b_.block_out, b_.combined);
@@ -2079,9 +2088,14 @@ class BatchEncoder {
         enc_.setComputePipelineState(p_.expert_order);
         enc_.setBuffer(b_.expert_ids, 0, 0);
         enc_.setBuffer(b_.order, 0, 1);
-        enc_.setBuffer(b_.run, 0, 2);
-        enc_.setBytes(&order_args, sizeof(order_args), 3);
-        dispatch_elementwise(enc_, order_args.n);
+        enc_.setBuffer(b_.count, 0, 2);
+        enc_.setBytes(&tile_args, sizeof(tile_args), 3);
+        dispatch_elementwise(enc_, n_ * kExpertsUsed);
+        enc_.setComputePipelineState(p_.expert_tiles);
+        enc_.setBuffer(b_.count, 0, 0);
+        enc_.setBuffer(b_.tiles, 0, 1);
+        enc_.setBytes(&tile_args, sizeof(tile_args), 2);
+        enc_.dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(kMaxExperts, 1, 1));
 
         enc_.group("experts");
         experts(*w.exp_gate, b_.mixed, b_.exp_gate, kExpertsUsed);
@@ -2612,6 +2626,7 @@ int run_bringup(int argc, char **argv) {
         .shexp_gate_batch = load("ffn.metal", "shexp_gate_batch"),
         .moe_router_batch = load("ffn.metal", "moe_router_batch"),
         .expert_order = load("ffn.metal", "expert_order"),
+        .expert_tiles = load("ffn.metal", "expert_tiles"),
         .experts_batch = load("q4k_matvec.metal", "q4k_experts_batch"),
         .moe_combine_batch = load("ffn.metal", "moe_combine_batch"),
         .ple_gate_batch = load("ple.metal", "ple_gate_batch"),
