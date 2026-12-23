@@ -59,6 +59,10 @@ class Engine {
     Engine(const Engine &) = delete;
     Engine &operator=(const Engine &) = delete;
 
+    // Back to the start, ready for another text. Zeroes all that is kept from token to token, 113
+    // MB in the real model.
+    void reset();
+
     // Reads the last n tokens of seen in one batch of up to kBatch. The first must be at a multiple
     // of kBatch. With output, logits() is then what follows the last one. Without, the last layer
     // only moves its caches on.
@@ -108,6 +112,8 @@ class Engine {
     void encode_pick(std::uint32_t pos);
     MTL::CommandBuffer *encode_step(std::size_t pos);
     void set_inputs(std::span<const std::uint32_t> seen);
+    void drop_steps();
+    [[nodiscard]] std::vector<MTL::Buffer *> state() const;
 
     // note(johnkimec): made in this order, and the pool goes last. it takes what Metal autoreleases
     // while the engine is built.

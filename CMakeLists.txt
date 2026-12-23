@@ -71,3 +71,5 @@ foreach(tool_src IN LISTS qwen4_tools)
   add_executable("${tool_name}" "${tool_src}")
   target_link_libraries("${tool_name}" PRIVATE qwen4)
 endforeach()
+# The line editor of macOS.
+target_link_libraries(chat PRIVATE edit)

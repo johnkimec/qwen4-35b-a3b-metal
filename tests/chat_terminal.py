@@ -1,0 +1,168 @@
+"""Use the chat program as a person does, in a terminal.
+
+uv run python tests/chat_terminal.py model.gguf build/release/bin/chat build/dump_llama/dump_chat
+
+Meant for the tiny model, whose answers are random words that go on until they are stopped. Checks
+that Ctrl-C ends an answer but not the program, that the commands work, that a long line of Korean
+arrives whole, that a conversation at the limit ends in a message, and that all output is UTF-8.
+llama.cpp's program counts the tokens that a message should have.
+"""
+
+import argparse
+import os
+import pty
+import re
+import select
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+LIMIT = 2047
+CTRL_C, CTRL_D = b"\x03", b"\x04"
+
+
+class Terminal:
+    def __init__(self, *command: str) -> None:
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.execv(command[0], command)
+        self.seen = b""
+
+    def read_until(self, pattern: str, seconds: float = 30) -> str:
+        """The output up to and with pattern."""
+        end = time.monotonic() + seconds
+        while True:
+            # Only a whole character at the end can match, so the rest may be cut.
+            text = self.seen.decode(errors="ignore")
+            if found := re.search(pattern, text):
+                self.seen = text[found.end() :].encode()
+                return text[: found.end()]
+            if not select.select([self.fd], [], [], max(0, end - time.monotonic()))[0]:
+                sys.exit(f"chat-terminal-check FAILED: no {pattern!r} after {text[-500:]!r}")
+            try:
+                self.seen += os.read(self.fd, 65536)
+            except OSError:
+                sys.exit(f"chat-terminal-check FAILED: it ended before {pattern!r}")
+
+    def say(self, line: str) -> None:
+        self.read_until("> ")
+        self.send(line)
+
+    def send(self, what: str | bytes) -> None:
+        data = what if isinstance(what, bytes) else what.encode() + b"\n"
+        # note(johnkimec): in small pieces, reading in between. a terminal holds about 1 KB each
+        # way, and the program waits when nobody reads its echo.
+        while data:
+            data = data[os.write(self.fd, data[:256]) :]
+            self.read_for(0.01)
+
+    def read_for(self, seconds: float) -> None:
+        end = time.monotonic() + seconds
+        while (left := end - time.monotonic()) > 0:
+            if select.select([self.fd], [], [], left)[0]:
+                self.seen += os.read(self.fd, 65536)
+
+    def exit_code(self) -> int:
+        while True:
+            try:
+                if not os.read(self.fd, 65536):
+                    break
+            except OSError:
+                break
+        return os.waitstatus_to_exitcode(os.waitpid(self.pid, 0)[1])
+
+
+def check(ok: bool, what: str) -> None:
+    if not ok:
+        sys.exit(f"chat-terminal-check FAILED: {what}")
+    print(f"ok  {what}")
+
+
+def llama_count(program: str, model: str, message: str) -> int:
+    """The tokens of a conversation with this one message, by llama.cpp."""
+    with tempfile.TemporaryDirectory() as tmp:
+        cases, out = Path(tmp) / "cases.bin", Path(tmp) / "out.txt"
+        texts = b"".join(struct.pack("<I", len(t)) + t for t in (b"user", message.encode(), b""))
+        cases.write_bytes(struct.pack("<II", 1, 1) + texts)
+        subprocess.run([program, model, cases, out], check=True, capture_output=True)
+        return len(out.read_text().splitlines()[1].split()) - 1
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("model")
+    ap.add_argument("chat", help="build/release/bin/chat")
+    ap.add_argument("llama", help="build/dump_llama/dump_chat")
+    args = ap.parse_args()
+
+    t = Terminal(args.chat, args.model)
+    t.say("Hello")
+    t.read_for(1)  # random words
+    t.send(CTRL_C)
+    end = t.read_until(r"\[(\d+) of 2047 tokens used.*\]")
+    check("Stopped" in end, "Ctrl-C stops an answer")
+    first = int(re.findall(r"\[(\d+) of", end)[-1])
+
+    t.say("/think")
+    t.read_until(r"\[Thinking is off\]")
+    t.say("/think ")
+    t.read_until(r"\[Thinking is on\]")
+    t.say("/wrong")
+    t.read_until("/quit   leave")
+    check(True, "/think switches, an unknown command prints the help")
+
+    t.read_until("> ")
+    t.send(b"half a line" + CTRL_C)
+    t.say("More")
+    t.read_for(0.5)
+    t.send(CTRL_C)
+    end = t.read_until(r"\[(\d+) of 2047 tokens used.*\]")
+    check("half a line" not in end.split("\r\n", 1)[1], "Ctrl-C at the prompt empties the line")
+    check(int(re.findall(r"\[(\d+) of", end)[-1]) > first, "the conversation goes on")
+
+    t.say("/new")
+    t.read_until(r"\[New conversation\]")
+    # note(johnkimec): 7200 characters, 17 KB. a plain terminal line would stop at 1024 bytes.
+    korean = "안녕 세계 " * 1200
+    t.say(korean)
+    end = t.read_until(r"\[Not sent.*?\]")
+    found = re.search(r"has (\d+) tokens", end)
+    want = llama_count(args.llama, args.model, korean)
+    check(found is not None and int(found[1]) == want, f"a line of 7200 characters, {want} tokens")
+
+    t.say("one two \\")
+    t.send("three")
+    end = t.read_until(r"\[(\d+) of 2047 tokens used.*\]", 60)
+    check(f"[{LIMIT} of" in end and "The conversation is full" in end, "an answer to the limit")
+    t.say("Still there?")
+    t.read_until(r"\[Not sent.*?\]")
+    check(True, "a message after that is not sent")
+
+    t.say("/new")
+    t.read_until(r"\[New conversation\]")
+    t.say("Hello")
+    t.read_for(0.5)
+    t.send(CTRL_C)
+    end = t.read_until(r"\[(\d+) of 2047 tokens used.*\]")
+    check("Stopped" in end, "after /new there is room again")
+    t.say("/quit")
+    check(t.exit_code() == 0, "/quit ends the program")
+
+    t = Terminal(args.chat, args.model)
+    t.read_until("> ")
+    t.send(CTRL_D)
+    check(t.exit_code() == 0, "Ctrl-D too")
+
+    piped = subprocess.run(
+        [args.chat, args.model], input=("안녕\n" * 3).encode(), capture_output=True, check=True
+    )
+    text = piped.stdout.decode()  # throws if a character was cut
+    check("\033" not in text and "\ufffd" not in text[:200], "piped output is plain UTF-8")
+    print("chat-terminal-check PASS")
+
+
+if __name__ == "__main__":
+    main()

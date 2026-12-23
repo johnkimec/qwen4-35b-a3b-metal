@@ -246,10 +246,7 @@ Engine::Engine(const gguf::Model &f, const Config &config, const EngineOptions &
 }
 
 Engine::~Engine() {
-    stop_picks();
-    if (next_ != nullptr) {
-        next_->release();
-    }
+    drop_steps();
     resident_->endResidency();
     resident_->release();
     for (MTL::Buffer *b : buffers_) {
@@ -261,6 +258,35 @@ Engine::~Engine() {
     }
     device_->release();
     pool_->release();
+}
+
+// Waits for the queued step, and forgets the one that is only encoded.
+void Engine::drop_steps() {
+    stop_picks();
+    if (next_ != nullptr) {
+        std::exchange(next_, nullptr)->release();
+    }
+}
+
+// All that is kept from token to token, the states of DeltaNet and PLE and the caches of QSA.
+std::vector<MTL::Buffer *> Engine::state() const {
+    std::vector<MTL::Buffer *> kept{ple_.hist};
+    for (const Layer &layer : layers_) {
+        if (const auto *deltanet = std::get_if<DeltaNetLayer>(&layer)) {
+            kept.insert(kept.end(), {deltanet->db.conv_state, deltanet->db.gdn_state});
+        } else {
+            const QsaBuffers &b = std::get<QsaLayer>(layer).qb;
+            kept.insert(kept.end(), {b.k_cache, b.v_cache, b.idx_cache});
+        }
+    }
+    return kept;
+}
+
+void Engine::reset() {
+    drop_steps();
+    for (MTL::Buffer *b : state()) {
+        std::memset(b->contents(), 0, b->length());
+    }
 }
 
 // QSA layer i at position pos, into the plan. Its arguments, cache offsets and sizes are the only
