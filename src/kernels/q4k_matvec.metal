@@ -17,15 +17,28 @@ struct MatvecArgs {
     uint n_rows; // rows of W, the length of y
 };
 
-// Sub-block j's 6-bit scale (x) and min (y).
+// note(johnkimec): for loops that send many reads out before the first is needed.
+#define UNROLL _Pragma("clang loop unroll(full)")
+
+// Sub-block j's 6-bit scale (x) and min (y), from the block's 12 scale bytes as 3 words.
 // note(johnkimec): ggml's get_scale_min_k4. sub-blocks 0-3 keep theirs in the low 6 bits of bytes
 // 0-3 and 4-7. sub-blocks 4-7 take the low 4 bits from bytes 8-11 and the top 2 bits from the
 // spare high bits of bytes 0-7.
-static inline uint2 scale_min(device const uchar* s, uint j) {
+static inline uint2 scale_min(uint3 s, uint j) {
+    const uint shift = (j % 4) * 8;
     if (j < 4) {
-        return uint2(s[j] & 63u, s[j + 4] & 63u);
+        return uint2((s.x >> shift) & 63u, (s.y >> shift) & 63u);
     }
-    return uint2((s[j + 4] & 0xFu) | ((s[j - 4] >> 6) << 4), (s[j + 4] >> 4) | ((s[j] >> 6) << 4));
+    const uint low = s.z >> shift;
+    return uint2((low & 0xFu) | (((s.x >> shift) & 0xC0u) >> 2),
+                 ((low >> 4) & 0xFu) | (((s.y >> shift) & 0xC0u) >> 2));
+}
+
+// The 4-bit values at bits 0-3 and 16-19 of v.
+// note(johnkimec): 0x6400 is 1024 as half, whose last bit counts 1, so 0x6400 | n is 1024 + n
+// exactly. with uchar to float conversions instead, the experts take 3.4 ms per token, not 3.0.
+static inline half2 two_nibbles(uint v) {
+    return as_type<half2>((v & 0x000F000Fu) | 0x64006400u) - 1024.0h;
 }
 
 // One part (64 weights, a quarter of block b) dotted with its 64 values of x, given as lo (x for
@@ -34,27 +47,32 @@ static inline uint2 scale_min(device const uchar* s, uint j) {
 // word k of the 8 covers bytes 4k to 4k + 3, so its low nibbles pair with lo[k] and its high
 // nibbles with hi[k]. sum q * x and x separately, so each sub-block's scale and min apply once,
 // since sum((d sc q - dmin m) x) = d sc sum(q x) - dmin m sum(x).
+// note(johnkimec): the block's first 16 bytes (d, dmin, scales) come in one read. they used to be
+// up to 8 reads for 64 weights. this and two_nibbles took the experts of one token from 4.2 to
+// 3.0 ms on real weights and choices (Dec 22). the results are the same bytes.
 static inline float q4k_part(device const block_q4_K& b, uint part, thread const float4* lo,
                              thread const float4* hi, float x_lo, float x_hi) {
-    const uint2 sm_lo = scale_min(b.scales, 2 * part);     // weights 0-31 of the part
-    const uint2 sm_hi = scale_min(b.scales, 2 * part + 1); // weights 32-63
-    device const uint4* q = (device const uint4*)(b.qs + 32 * part);
+    device const uint4* words = reinterpret_cast<device const uint4*>(&b);
+    const uint4 head = words[0];
+    const uint2 sm_lo = scale_min(head.yzw, 2 * part);     // weights 0-31 of the part
+    const uint2 sm_hi = scale_min(head.yzw, 2 * part + 1); // weights 32-63
+    device const uint4* q = words + 1 + 2 * part;
     float qx_lo = 0.0f;
     float qx_hi = 0.0f;
-    for (uint k = 0; k < 2; ++k) {
+    UNROLL for (uint k = 0; k < 2; ++k) {
         const uint4 v = q[k];
-        for (uint u = 0; u < 4; ++u) {
-            const uint word = v[u];
-            const float4 q_lo = float4(uint4(word & 0xFu, (word >> 8) & 0xFu, (word >> 16) & 0xFu,
-                                             (word >> 24) & 0xFu));
-            const float4 q_hi = float4(uint4((word >> 4) & 0xFu, (word >> 12) & 0xFu,
-                                             (word >> 20) & 0xFu, word >> 28));
-            qx_lo += dot(q_lo, lo[k * 4 + u]);
-            qx_hi += dot(q_hi, hi[k * 4 + u]);
+        UNROLL for (uint u = 0; u < 4; ++u) {
+            const half2 lo02 = two_nibbles(v[u]);
+            const half2 lo13 = two_nibbles(v[u] >> 8);
+            const half2 hi02 = two_nibbles(v[u] >> 4);
+            const half2 hi13 = two_nibbles(v[u] >> 12);
+            qx_lo += dot(float4(lo02.x, lo13.x, lo02.y, lo13.y), lo[k * 4 + u]);
+            qx_hi += dot(float4(hi02.x, hi13.x, hi02.y, hi13.y), hi[k * 4 + u]);
         }
     }
-    const float d = float(b.d);
-    const float dmin = float(b.dmin);
+    const half2 scale = as_type<half2>(head.x); // d and dmin
+    const float d = float(scale.x);
+    const float dmin = float(scale.y);
     return d * (float(sm_lo.x) * qx_lo + float(sm_hi.x) * qx_hi) -
            dmin * (float(sm_lo.y) * x_lo + float(sm_hi.y) * x_hi);
 }
@@ -156,42 +174,43 @@ kernel void q4k_matvec_id(device const char* w     [[buffer(0)]],
         return;
     }
     const uint row0 = first + (lane / lanes) * R; // this lane's rows
+    const uint p = lane % lanes;                  // its part of each row
     device const block_q4_K* we =
-        (device const block_q4_K*)(w + ulong(ids[slot]) * a.expert_bytes);
-    device const float4* xs4 = x + (slot * a.x_stride) / 4;
+        reinterpret_cast<device const block_q4_K*>(w + ulong(ids[slot]) * a.expert_bytes) +
+        row0 * nb + p / 4;
+    device const float4* xs = x + (slot * a.x_stride) / 4 + p * 16;
 
+    float4 lo[8];
+    float4 hi[8];
+    float x_lo = 0.0f;
+    float x_hi = 0.0f;
+    UNROLL for (uint k = 0; k < 8; ++k) {
+        lo[k] = xs[k];
+        hi[k] = xs[k + 8];
+    }
+    UNROLL for (uint k = 0; k < 8; ++k) {
+        x_lo += lo[k].x + lo[k].y + lo[k].z + lo[k].w;
+        x_hi += hi[k].x + hi[k].y + hi[k].z + hi[k].w;
+    }
     float acc[R];
-    for (uint r = 0; r < R; ++r) {
-        acc[r] = 0.0f;
+    UNROLL for (uint r = 0; r < R; ++r) {
+        acc[r] = q4k_part(we[r * nb], p % 4, lo, hi, x_lo, x_hi);
     }
-    for (uint p = lane % lanes; p < nb * 4; p += 32) {
-        const uint part = p % 4;
-        float4 lo[8];
-        float4 hi[8];
-        float x_lo = 0.0f;
-        float x_hi = 0.0f;
-        device const float4* xs = xs4 + ((p / 4) * 256 + part * 64) / 4;
-        for (uint k = 0; k < 8; ++k) {
-            lo[k] = xs[k];
-            hi[k] = xs[k + 8];
-            x_lo += lo[k].x + lo[k].y + lo[k].z + lo[k].w;
-            x_hi += hi[k].x + hi[k].y + hi[k].z + hi[k].w;
+
+    // The sum over the lanes of a set, for its R rows. Lane r of the set writes row r.
+    device float* yr = y + slot * a.n_rows + row0;
+    UNROLL for (uint r = 0; r < R; ++r) {
+        float total = acc[r];
+        if (side == 1) {
+            total = simd_sum(total);
+        } else {
+            // note(johnkimec): the same pairs in the same order as simd_sum over 8 lanes.
+            total += simd_shuffle(total, ushort(lane ^ 1));
+            total += simd_shuffle(total, ushort(lane ^ 2));
+            total += simd_shuffle(total, ushort(lane ^ 4));
         }
-        for (uint r = 0; r < R; ++r) {
-            const uint row = row0 + r;
-            if (row >= a.n_rows) {
-                break;
-            }
-            acc[r] += q4k_part(we[ulong(row) * nb + p / 4], part, lo, hi, x_lo, x_hi);
-        }
-    }
-    for (uint t = 0; t < side; ++t) {
-        for (uint r = 0; r < R; ++r) {
-            const float total = simd_sum(lane / lanes == t ? acc[r] : 0.0f);
-            const uint row = first + t * R + r;
-            if (lane == 0 && row < a.n_rows) {
-                y[slot * a.n_rows + row] = total;
-            }
+        if (p == r) {
+            yr[r] = total;
         }
     }
 }
@@ -204,9 +223,10 @@ template [[host_name("q4k_matvec_r4_f16")]] kernel q4k_matvec_t q4k_matvec<half,
 template [[host_name("q4k_matvec_r8_f32")]] kernel q4k_matvec_t q4k_matvec<float, 8>;
 template [[host_name("q4k_matvec_r8_f16")]] kernel q4k_matvec_t q4k_matvec<half, 8>;
 
-// note(johnkimec): R = 4, as kExpertRows in tools/bringup.cpp. measured on the real model with all
-// 24 expert matvecs per layer, 21.7 ms of GPU time per token at R = 1, 20.7 at 4 and 20.8 at 8.
-template [[host_name("q4k_matvec_id")]] kernel decltype(q4k_matvec_id<4>) q4k_matvec_id<4>;
+// note(johnkimec): R = 2, as kExpertRows in tools/bringup.cpp. the experts of one token take 2.95
+// ms at R = 2 and 3.30 at 4 (Dec 22). more rows per read of x do not help, since they are bound by
+// the arithmetic. with all weights in the GPU's cache they are only 7 to 9% faster.
+template [[host_name("q4k_matvec_id")]] kernel decltype(q4k_matvec_id<2>) q4k_matvec_id<2>;
 
 // dst[i] = src[i] rounded to half (round to nearest even).
 kernel void f32_to_f16(device const float* src [[buffer(0)]],
@@ -223,14 +243,12 @@ struct ExpertBatchArgs {
     uint expert_bytes; // bytes of one expert's matrix in the 3D tensor
 };
 
-// note(johnkimec): for loops that send many reads out before the first is needed.
-#define UNROLL _Pragma("clang loop unroll(full)")
-
 constant uint kMaxTile = 32; // as kMaxTile in tools/bringup.cpp
 
 // Weights 32j + 16h to 32j + 16h + 15 of block b, as fp32.
 static inline void q4k_unpack(device const block_q4_K& b, uint j, uint h, thread float4* v) {
-    const float2 sm = float2(scale_min(b.scales, j)) * float2(b.d, b.dmin);
+    const uint4 head = *reinterpret_cast<device const uint4*>(&b); // d, dmin and scales
+    const float2 sm = float2(scale_min(head.yzw, j)) * float2(as_type<half2>(head.x));
     const uint4 q = ((device const uint4*)(b.qs + 32 * (j / 2)))[h];
     // The low halves of the 32 bytes are sub-block j of an even j, the high halves of an odd one.
     const uint shift = (j % 2) * 4;

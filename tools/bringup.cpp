@@ -177,7 +177,7 @@ static_assert(kBatch % kAttnTokens == 0);
 static_assert(kQHeads / kKvHeads * kAttnTokens == kSimdWidth);
 constexpr std::uint32_t kTileRows = 64; // rows of an expert per threadgroup, q4k_experts_batch
 static_assert(kExpertFf % kTileRows == 0 && kEmbd % kTileRows == 0);
-constexpr std::uint32_t kExpertRows = 4; // rows of an expert per set, R in q4k_matvec_id
+constexpr std::uint32_t kExpertRows = 2; // rows of an expert per set, R in q4k_matvec_id
 constexpr std::uint32_t kAttnChunk = 32; // cells per SIMD group in qsa_attn
 // Floats one of them leaves for qsa_attn_merge, a head's weighted sum of v, then its max and sum.
 constexpr std::uint32_t kAttnPart = kAttnDim + 4;
