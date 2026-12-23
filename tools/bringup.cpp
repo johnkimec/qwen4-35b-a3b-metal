@@ -46,6 +46,7 @@
 #include <fstream>
 #include <functional>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <span>
@@ -1750,8 +1751,9 @@ class BatchEncoder {
         dispatch_elementwise(enc_, n_ * kEmbd);
     }
 
-    // One layer, from b.streams to b.streams.
-    void layer(const Layer &layer) {
+    // One layer, from b.streams to b.streams. A QSA layer copies every token's attn_pregate to
+    // pregate_copy if there is one.
+    void layer(const Layer &layer, MTL::Buffer *pregate_copy = nullptr) {
         if (const auto *deltanet = std::get_if<DeltaNetLayer>(&layer)) {
             attn_blend(deltanet->w);
             deltanet_block(deltanet->dw, deltanet->db);
@@ -1762,6 +1764,14 @@ class BatchEncoder {
         attn_blend(qsa.w);
         qsa_keys(qsa.qw, qsa.qb);
         qsa_attention(qsa.qw, qsa.qb);
+        if (pregate_copy != nullptr) {
+            const EltArgs args{n_ * kAttnOut, 1.0F};
+            enc_.setComputePipelineState(p_.scale);
+            enc_.setBuffer(b_.pregate, 0, 0);
+            enc_.setBuffer(pregate_copy, 0, 1);
+            enc_.setBytes(&args, sizeof(args), 2);
+            dispatch_elementwise(enc_, args.n);
+        }
         end(qsa.w);
     }
 
@@ -2342,6 +2352,18 @@ void dump_layer(qwen4::Dump &dump, const QsaLayer &layer, std::uint32_t n_tokens
     dump_layer_end(dump, layer.n, layer.w, layer.b);
 }
 
+// Writes the first n_tokens rows of a QSA layer's K and V caches, as fp32 and with llama.cpp's
+// names.
+void dump_caches(qwen4::Dump &dump, const QsaLayer &layer, std::uint32_t n_tokens) {
+    std::vector<float> rows(std::size_t{n_tokens} * kKv);
+    const auto write = [&](const char *name, MTL::Buffer *cache) {
+        std::copy_n(static_cast<const _Float16 *>(cache->contents()), rows.size(), rows.begin());
+        dump.write(name + std::to_string(layer.n), rows.data(), {n_tokens, kKv});
+    };
+    write("cache_k_l", layer.qb.k_cache);
+    write("cache_v_l", layer.qb.v_cache);
+}
+
 // Writes PLE's tensors of layer 1. Its history is the first conv_state_at of the layer, so call
 // this before dump_layer.
 void dump_ple(qwen4::Dump &dump, const Ple &e) {
@@ -2538,6 +2560,7 @@ struct Options {
     bool profile = false;
     bool profile_kernels = false;
     std::optional<std::vector<std::uint32_t>> dump_layers; // empty for no dumps
+    bool dump_generated = false; // dump from the prompt's last token on, not every step
 };
 
 // "0,3" as {0, 3} and "none" as {}. nullopt if text is neither.
@@ -2579,6 +2602,8 @@ std::optional<Options> parse_options(std::span<char *const> args) {
             o.profile_kernels = a != "--profile";
         } else if (a == "--ref-f16-inputs") {
             o.ref_f16_inputs = true;
+        } else if (a == "--dump-generated") {
+            o.dump_generated = true;
         } else if (constexpr std::string_view kFlag = "--dump-layers="; a.starts_with(kFlag)) {
             o.dump_layers = parse_layers(a.substr(kFlag.size()));
             if (!o.dump_layers) {
@@ -2607,7 +2632,7 @@ int run_bringup(int argc, char **argv) {
         std::fprintf(stderr,
                      "usage: bringup model.gguf refs_dir out_dir"
                      " [--generate [--no-batch] | --ref-f16-inputs] [--dump-layers=0,3 | none]"
-                     " [--profile[=kernels]]\n");
+                     " [--dump-generated] [--profile[=kernels]]\n");
         return 2;
     }
     const bool generate = opts->generate;
@@ -2789,6 +2814,14 @@ int run_bringup(int argc, char **argv) {
     if (generate && opts->batch) {
         batch = batch_buffers(floats, config.n_experts);
     }
+    // Where a batch leaves attn_pregate of all its tokens, for each dumped QSA layer. nullptr for
+    // the others and for the last layer, which works it out for one token only.
+    std::vector<MTL::Buffer *> pregate_copy(n_layers, nullptr);
+    for (std::size_t i = 0; generate && i + 1 < n_layers; ++i) {
+        if (dump_layer_n[i] && std::holds_alternative<QsaLayer>(layers[i])) {
+            pregate_copy[i] = floats(kBatch * kAttnOut);
+        }
+    }
     if (std::ranges::find(buffers, nullptr) != buffers.end()) {
         return qwen4::die("buffer allocation failed");
     }
@@ -2906,6 +2939,23 @@ int run_bringup(int argc, char **argv) {
         dump.write("logits", data(logits), {n_vocab});
     };
 
+    // With the dump of the prompt's last token, for each dumped QSA layer: the K and V caches, and
+    // attn_pregate of every prompt token as prompt_attn_pregate.
+    std::vector<std::vector<float>> prompt_pregate(n_layers);
+    const auto write_prompt = [&] {
+        const auto n_tokens = static_cast<std::uint32_t>(ref.prompt.size());
+        for (std::size_t i = 0; i < n_layers; ++i) {
+            if (const auto *qsa = std::get_if<QsaLayer>(&layers[i]);
+                qsa != nullptr && dump_layer_n[i]) {
+                dump_caches(dump, *qsa, n_tokens);
+            }
+            if (pregate_copy[i] != nullptr) {
+                dump.write(qwen4::layer_name("prompt_attn_pregate", static_cast<int>(i)),
+                           prompt_pregate[i].data(), {n_tokens, kAttnOut});
+            }
+        }
+    };
+
     std::vector<Top2> top; // after each step
     const auto start = std::chrono::steady_clock::now();
     std::size_t first = 0; // the first step that runs on its own
@@ -2932,7 +2982,7 @@ int run_bringup(int argc, char **argv) {
                 b.ple(ple);
             }
             if (i + 1 < n_layers) {
-                b.layer(layers[i]);
+                b.layer(layers[i], pregate_copy[i]);
             } else {
                 b.last_layer(layers[i], last);
             }
@@ -2951,12 +3001,19 @@ int run_bringup(int argc, char **argv) {
         if (qwen4::run_pass(qwen4::encode_pass(queue, enc, prof), [] {}, prof) < 0) {
             return 1;
         }
+        for (std::size_t i = 0; i < n_layers; ++i) {
+            if (pregate_copy[i] != nullptr) {
+                std::copy_n(data(pregate_copy[i]), n * kAttnOut,
+                            std::back_inserter(prompt_pregate[i]));
+            }
+        }
         top.resize(first);
         if (last) {
             top.back() = top_two(std::span(data(logits), vocab));
             if (dumping) {
                 dump.step(static_cast<int>(first - 1));
                 dump.write("logits", data(logits), {static_cast<std::int64_t>(vocab)});
+                write_prompt();
             }
         }
     }
@@ -3033,7 +3090,18 @@ int run_bringup(int argc, char **argv) {
             decode_ms += std::chrono::steady_clock::now() - t0;
             decode_gpu_ms += gpu_ms;
         }
-        write_dump(static_cast<int>(step));
+        for (std::size_t i = 0; step < ref.prompt.size() && i < n_layers; ++i) {
+            if (pregate_copy[i] != nullptr) {
+                std::copy_n(data(std::get<QsaLayer>(layers[i]).qb.pregate), kAttnOut,
+                            std::back_inserter(prompt_pregate[i]));
+            }
+        }
+        if (!opts->dump_generated || step + 1 >= ref.prompt.size()) {
+            write_dump(static_cast<int>(step));
+            if (generate && step + 1 == ref.prompt.size()) {
+                write_prompt();
+            }
+        }
     }
     if (dumping) {
         std::printf("wrote %zu steps to %s\n", n_steps, opts->out.c_str());

@@ -117,7 +117,13 @@ real-check: release
 long-check:
 	$(MAKE) real-check PROMPTS=long
 
-# Reading the prompt in batches (the default) against one token at a time, on the tiny model, all
+# The tiny model with 8 layers, attention in layers 3 and 7. Only batch-check uses it.
+TINY8 := models/tiny8/tiny8-Q4_K_M.gguf
+$(TINY8):
+	$(UV) python reference/make_tiny.py --layers 8 --out models/tiny8
+	reference/build_tiny.sh models/tiny8
+
+# Reading the prompt in batches (the default) against one token at a time, on both tiny models, all
 # within rel 1e-4. Prompts of 127, 128, 159 and 161 tokens for the switch between matmul and
 # matmul_wide in the large matrices (127 matmul only, 128 matmul_wide only, 159 leaves matmul 31
 # tokens, 161 leaves none). 259, 266, 267, 271, 288, 299 and 300 in one batch (all but 288 and 300
@@ -126,18 +132,35 @@ long-check:
 # note(johnkimec): against our own one-token path, since llama.cpp rounds differently in batches.
 # note(johnkimec): the indexer's pooled keys are compared too, as the first generated token reads
 # them. the logits cannot show an error there while the mask keeps every block.
-batch-check: release
-	@set -e; for n in 127 128 159 161 259 266 267 271 288 299 300 515 525; do \
-	  ref=refs/tiny-batch-$$n; out=out/tiny-batch-$$n; \
+# note(johnkimec): the last layer runs the attention for one token only, so with 4 layers no
+# attention of many tokens is tested. with 8, layer 3's attention output of every token is judged
+# (prompt_attn_pregate-3).
+# note(johnkimec): every length runs even after a failure. the last line lists what failed.
+BATCH_LENGTHS := 127 128 159 161 259 266 267 271 288 299 300 515 525
+batch-check: release $(TINY8)
+	$(MAKE) real-check PROMPTS="$(PROMPTS) long" BRINGUP_FLAGS=
+	@set -e; bad=; for m in tiny tiny8; do for n in $(BATCH_LENGTHS); do \
+	  model=models/$$m/$$m-Q4_K_M.gguf; ref=refs/$$m-batch-$$n; out=out/$$m-batch-$$n; \
+	  layers=0,1,2,3; if [ $$m = tiny8 ]; then layers=3,7; fi; \
 	  if [ ! -f $$ref/manifest.json ]; then \
 	    head -n $$n refs/real-long/tokens.txt > out/tokens-$$n.txt; \
-	    $(DUMP_LLAMA) -m $(TINY) -o $$ref --tokens out/tokens-$$n.txt -n 8 -ngl 99 \
+	    $(DUMP_LLAMA) -m $$model -o $$ref --tokens out/tokens-$$n.txt -n 8 -ngl 99 \
 	      --filter '^$$'; \
 	  fi; \
 	  rm -rf $$out-one $$out; \
-	  $(BRINGUP) $(TINY) $$ref $$out-one --generate --no-batch; \
-	  $(BRINGUP) $(TINY) $$ref $$out --generate; \
-	  $(UV) python reference/compare_dump.py $$out $$out-one --only '^logits$$'; \
-	  $(UV) python reference/compare_dump.py $$out $$out-one --step $$n --only '^indexer_k-3$$'; \
-	done
-	$(MAKE) real-check PROMPTS="$(PROMPTS) long" BRINGUP_FLAGS=
+	  $(BRINGUP) $$model $$ref $$out-one --generate --no-batch --dump-layers=$$layers \
+	    --dump-generated || bad="$$bad $$m-$$n-one-tokens"; \
+	  $(BRINGUP) $$model $$ref $$out --generate --dump-layers=$$layers --dump-generated \
+	    || bad="$$bad $$m-$$n-tokens"; \
+	  $(UV) python reference/compare_dump.py $$out $$out-one --only '^logits$$' \
+	    || bad="$$bad $$m-$$n-logits"; \
+	  $(UV) python reference/compare_dump.py $$out $$out-one --step $$n --only '^indexer_k-' \
+	    || bad="$$bad $$m-$$n-keys"; \
+	  if [ $$m = tiny8 ]; then \
+	    $(UV) python reference/compare_dump.py $$out $$out-one --step $$((n - 1)) \
+	      --only '^prompt_attn_pregate-3$$' || bad="$$bad $$m-$$n-attention"; \
+	    $(UV) python reference/compare_dump.py $$out $$out-one --step $$((n - 1)) \
+	      --only '^cache_[kv]_l7$$' || bad="$$bad $$m-$$n-caches"; \
+	  fi; \
+	done; done; \
+	if [ -n "$$bad" ]; then echo "batch-check FAILED:$$bad"; exit 1; fi

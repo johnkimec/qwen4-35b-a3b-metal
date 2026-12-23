@@ -2,6 +2,10 @@
 
 uv run python reference/make_tiny.py
 then reference/build_tiny.sh
+
+The one with 8 layers for make batch-check:
+uv run python reference/make_tiny.py --layers 8 --out models/tiny8
+then reference/build_tiny.sh models/tiny8
 """
 import argparse
 import json
@@ -18,7 +22,7 @@ TINY = ROOT / "models" / "tiny"
 # note(johnkimec): only shrink what's a loop count. widths (hidden 2048, heads, head dims,
 # expert dim 512, top-8, hc low rank) stay real so the engine runs the same kernels.
 SHRINK = {
-    "num_hidden_layers": 4,         # one 3 DeltaNet + 1 QSA cycle
+    "num_hidden_layers": 4,         # one 3 DeltaNet + 1 QSA cycle, --layers changes it
     "num_experts": 16,              # real 256, top-8 unchanged
     "ngram_vocab_size_base": 4096,  # real ~10M rows per head -> ~67K rows total
     "split_ngram_parts": 1,         # one shard: the converter expects exactly this many
@@ -47,7 +51,7 @@ FILL = (
 DROP = ("model_type", "architectures", "mtp", "mtp_num_hidden_layers", "transformers_version")
 
 
-def tiny_config(src: Path) -> Qwen4MoeTextConfig:
+def tiny_config(src: Path, n_layers: int) -> Qwen4MoeTextConfig:
     full = json.loads((src / "config.json").read_text())
     text = dict(full.get("text_config", full))
 
@@ -58,9 +62,9 @@ def tiny_config(src: Path) -> Qwen4MoeTextConfig:
 
     for k in DROP:
         text.pop(k, None)
-    text.update(SHRINK)
+    text.update(SHRINK, num_hidden_layers=n_layers)
     if text.get("layer_types"):
-        text["layer_types"] = text["layer_types"][: SHRINK["num_hidden_layers"]]
+        text["layer_types"] = text["layer_types"][:n_layers]
     return Qwen4MoeTextConfig(**text)
 
 
@@ -98,6 +102,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", default="Qwen/Qwen4-35B-A3B", help="HF repo for config + tokenizer (no weights)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--layers", type=int, default=SHRINK["num_hidden_layers"], help="a multiple of 4")
+    ap.add_argument("--out", type=Path, default=TINY, help="folder for hf/, the config stays in models/tiny/src")
     args = ap.parse_args()
 
     src = TINY / "src"
@@ -107,7 +113,7 @@ def main() -> None:
         allow_patterns=["config.json", "generation_config.json", "tokenizer*", "tokenizer-compat/*", "*.jinja"],
     )
 
-    cfg = tiny_config(src)
+    cfg = tiny_config(src, args.layers)
     print(f"layers {cfg.layer_types}, experts {cfg.num_experts} top-{cfg.num_experts_per_tok}, "
           f"hidden {cfg.hidden_size}, ple layers {cfg.ple_layer_ids}")
 
@@ -117,7 +123,7 @@ def main() -> None:
     n = sum(p.numel() for p in model.parameters())
     print(f"{n / 1e9:.2f}B params")
 
-    out = TINY / "hf"
+    out = args.out / "hf"
     model.save_pretrained(out)
     # note(johnkimec): the converter needs the real tokenizer next to the weights.
     for f in src.iterdir():
