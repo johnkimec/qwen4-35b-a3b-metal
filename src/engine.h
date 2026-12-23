@@ -77,6 +77,8 @@ class Engine {
     // Waits for the running step. With more, the step after it is queued first, and it reads the
     // token this one picks.
     Pick next_pick(bool more);
+    // Waits for a step that is still queued and drops its token.
+    void stop_picks();
 
     [[nodiscard]] std::span<const float> logits() const { return {data(logits_), vocab_}; }
     [[nodiscard]] double map_ms() const { return map_ms_; } // time spent mapping the weights

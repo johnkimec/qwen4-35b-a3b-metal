@@ -6,7 +6,8 @@ Every case is encoded twice, with special tokens as plain text and as tokens, an
 The cases are the prompts in reference/prompts, a hard set written out below, the text of every
 token of the vocab, every Unicode character on its own between letters and spaces, and random mixes
 of the hard set's pieces. Both programs also write the bytes of every token and which tokens end an
-answer.
+answer. The engine's program also streams every case byte by byte and fails if half a character
+comes out.
 """
 
 import argparse

@@ -246,9 +246,7 @@ Engine::Engine(const gguf::Model &f, const Config &config, const EngineOptions &
 }
 
 Engine::~Engine() {
-    if (running_ != nullptr) {
-        finish_pass(running_, nullptr);
-    }
+    stop_picks();
     if (next_ != nullptr) {
         next_->release();
     }
@@ -457,6 +455,12 @@ Engine::Pick Engine::next_pick(bool more) {
         throw std::runtime_error("the GPU failed at position " + std::to_string(running_pos_));
     }
     return {static_cast<const Top2 *>(pick_.top->contents())[running_pos_++], gpu_ms};
+}
+
+void Engine::stop_picks() {
+    if (running_ != nullptr) {
+        finish_pass(std::exchange(running_, nullptr), nullptr);
+    }
 }
 
 } // namespace qwen4

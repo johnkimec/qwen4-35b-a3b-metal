@@ -35,4 +35,17 @@ struct Utf8Char {
 };
 Utf8Char utf8_char(std::string_view s);
 
+// Cuts a stream of bytes at whole characters, so that half of one is never printed. What comes out
+// is always valid UTF-8. Bytes that no character can start with come out as U+FFFD.
+class Utf8Stream {
+  public:
+    // The characters that are whole now that bytes have come in.
+    std::string push(std::string_view bytes);
+    // Ends the stream. U+FFFD if it stopped inside a character, else nothing.
+    std::string finish();
+
+  private:
+    std::string held_; // the start of a character, at most 3 bytes
+};
+
 } // namespace qwen4

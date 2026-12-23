@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <iterator>
+#include <utility>
 
 namespace qwen4 {
 
@@ -54,6 +56,30 @@ Utf8Char utf8_char(std::string_view s) {
         return {};
     }
     return {c, n};
+}
+
+std::string Utf8Stream::push(std::string_view bytes) {
+    held_ += bytes;
+    std::string out;
+    std::string_view rest = held_;
+    while (!rest.empty()) {
+        const Utf8Char u = utf8_char(rest);
+        if (u.bytes == 0 && rest.size() < utf8_length(byte(rest[0])) &&
+            std::ranges::all_of(rest.substr(1), is_continuation)) {
+            break; // more bytes may complete it
+        }
+        // note(johnkimec): utf8_char lets surrogates through for the tokenizer, but they are not
+        // valid in UTF-8.
+        const bool surrogate = u.c >= 0xD800 && u.c < 0xE000;
+        out += u.bytes == 0 || surrogate ? kReplacementUtf8 : rest.substr(0, u.bytes);
+        rest.remove_prefix(std::max<std::size_t>(u.bytes, 1));
+    }
+    held_ = std::string(rest);
+    return out;
+}
+
+std::string Utf8Stream::finish() {
+    return std::exchange(held_, {}).empty() ? std::string() : std::string(kReplacementUtf8);
 }
 
 } // namespace qwen4
