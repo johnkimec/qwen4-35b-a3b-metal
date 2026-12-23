@@ -356,6 +356,12 @@ struct OutGateBatchArgs {
     std::uint32_t z_stride;
 };
 
+// Same layout as NormMulArgs in rms_norm.metal.
+struct NormMulArgs {
+    std::uint32_t n;
+    float eps;
+    std::uint32_t n_w;
+};
 // Same layout as TileArgs in ffn.metal.
 struct TileArgs {
     std::uint32_t n_experts;
@@ -566,6 +572,8 @@ struct Pipelines {
     MTL::ComputePipelineState *attn_gate;
     MTL::ComputePipelineState *matvec_r8;
     // For batches of the prompt.
+    MTL::ComputePipelineState *rms_norm_mul_1;
+    MTL::ComputePipelineState *rms_norm_mul_8;
     MTL::ComputePipelineState *matmul_q8_0;
     MTL::ComputePipelineState *matmul_bf16;
     MTL::ComputePipelineState *matmul_f32;
@@ -1765,8 +1773,8 @@ class BatchEncoder {
 
         matmul(e.key_w, b_.ple_embd, b_.ple_key);
         matmul(e.value_w, b_.ple_embd, b_.ple_value);
-        norm_mul(e.norm_key_w, b_.ple_key, b_.ple_key, kStreams, kEmbd, n_);
-        norm_mul(e.norm_query_w, streams_, b_.ple_query, kStreams, kEmbd, n_);
+        norm_mul(e.norm_key_w, b_.ple_key, b_.ple_key, {.per_row = kStreams, .dim = kEmbd}, n_);
+        norm_mul(e.norm_query_w, streams_, b_.ple_query, {.per_row = kStreams, .dim = kEmbd}, n_);
         enc_.setComputePipelineState(p_.ple_gate_batch);
         enc_.setBuffer(b_.ple_key, 0, 0);
         enc_.setBuffer(b_.ple_query, 0, 1);
@@ -1776,7 +1784,8 @@ class BatchEncoder {
         enc_.dispatchThreadgroups(MTL::Size(NS::UInteger{n_} * kStreams, 1, 1),
                                   MTL::Size(kNormThreads, 1, 1));
 
-        norm_mul(e.norm_conv_w, b_.ple_gated, b_.ple_conv_in, kStreams, kEmbd, n_);
+        norm_mul(e.norm_conv_w, b_.ple_gated, b_.ple_conv_in, {.per_row = kStreams, .dim = kEmbd},
+                 n_);
         enc_.setComputePipelineState(p_.ple_conv_batch);
         enc_.setBuffer(b_.ple_conv_in, 0, 0);
         weights_.bind(enc_, e.conv_w, 1);
@@ -1837,18 +1846,30 @@ class BatchEncoder {
                                   MTL::Size(std::min(dim, kNormThreads), 1, 1));
     }
 
-    // The same for n_groups groups per row, then times w, which repeats for every row (and every
+    // The groups of numbers in each row that are normed on their own.
+    struct NormGroups {
+        std::uint32_t per_row;
+        std::uint32_t dim;
+    };
+
+    // norm for the groups of n_rows rows, then times w, which repeats for every row (and every
     // group, if it is only dim long).
-    void norm_mul(const Tensor &w, MTL::Buffer *x, MTL::Buffer *y, std::uint32_t n_groups,
-                  std::uint32_t dim, std::uint32_t n_rows) {
-        norm(x, y, n_rows * n_groups, dim, t_.eps);
-        const MulHeadArgs args{n_rows * n_groups * dim, static_cast<std::uint32_t>(w.ne[0])};
-        enc_.setComputePipelineState(p_.mul_head);
-        enc_.setBuffer(y, 0, 0);
+    void norm_mul(const Tensor &w, MTL::Buffer *x, MTL::Buffer *y, const NormGroups &groups,
+                  std::uint32_t n_rows) {
+        const NormMulArgs args{groups.dim, t_.eps,
+                               static_cast<std::uint32_t>(w.ne[0]) / groups.dim};
+        const std::uint32_t threads = std::min(groups.dim, kNormThreads);
+        const std::uint32_t per_thread = groups.dim / threads;
+        if (per_thread != 1 && per_thread != 8) {
+            throw std::logic_error("no rms_norm_mul for this size");
+        }
+        enc_.setComputePipelineState(per_thread == 1 ? p_.rms_norm_mul_1 : p_.rms_norm_mul_8);
+        enc_.setBuffer(x, 0, 0);
         weights_.bind(enc_, w, 1);
         enc_.setBuffer(y, 0, 2);
         enc_.setBytes(&args, sizeof(args), 3);
-        dispatch_elementwise(enc_, args.n);
+        enc_.dispatchThreadgroups(MTL::Size(NS::UInteger{n_rows} * groups.per_row, 1, 1),
+                                  MTL::Size(threads, 1, 1));
     }
 
     // The rows rope turns and the tokens from one to the next, 1 for a row per token, kIdxBlock for
@@ -1874,7 +1895,7 @@ class BatchEncoder {
     void mix(const HcMixWeights &w, MTL::Buffer *in) {
         const HcMixArgs args{kEmbd, kStreams, kLowRank, kLowRank + kStreams, t_.eps};
         enc_.group("blends");
-        norm_mul(w.gamma, in, b_.normed, kStreams, kEmbd, n_);
+        norm_mul(w.gamma, in, b_.normed, {.per_row = kStreams, .dim = kEmbd}, n_);
         matmul(w.down_inject, b_.normed, b_.low);
         enc_.setComputePipelineState(p_.hc_low_batch);
         enc_.setBuffer(b_.low, 0, 0);
@@ -1991,7 +2012,7 @@ class BatchEncoder {
             return;
         }
         run(p_.indexer_pool_batch, cache.idx_cache, b_.idx_pool, n_blocks * kIdxDim);
-        norm_mul(*w.idx_k_norm, b_.idx_pool, b_.idx_pool, 1, kIdxDim, n_blocks);
+        norm_mul(*w.idx_k_norm, b_.idx_pool, b_.idx_pool, {.per_row = 1, .dim = kIdxDim}, n_blocks);
         rope(b_.idx_pool, b_.idx_rope, kIdxDim, kIdxDim, {.n = n_blocks, .pos_step = kIdxBlock});
         run(p_.indexer_store_pool_batch, b_.idx_rope, cache.idx_cache, n_blocks * kIdxDim);
     }
@@ -2011,8 +2032,8 @@ class BatchEncoder {
         enc_.setBuffer(b_.q_gate, 0, 2);
         enc_.setBytes(&split_args, sizeof(split_args), 3);
         dispatch_elementwise(enc_, n_ * kAttnOut);
-        norm_mul(*w.q_norm, b_.q, b_.q, kQHeads, kAttnDim, n_);
-        norm_mul(*w.k_norm, b_.k, b_.k, kKvHeads, kAttnDim, n_);
+        norm_mul(*w.q_norm, b_.q, b_.q, {.per_row = kQHeads, .dim = kAttnDim}, n_);
+        norm_mul(*w.k_norm, b_.k, b_.k, {.per_row = kKvHeads, .dim = kAttnDim}, n_);
         rope(b_.q, b_.q_rope, kAttnOut, kAttnDim, {.n = n_, .pos_step = 1});
         rope(b_.k, b_.k_rope, kKv, kAttnDim, {.n = n_, .pos_step = 1});
 
@@ -2638,6 +2659,8 @@ int run_bringup(int argc, char **argv) {
         .qsa_attn_merge = load("qsa.metal", "qsa_attn_merge"),
         .attn_gate = load("qsa.metal", "attn_gate"),
         .matvec_r8 = load("q8_0_matvec.metal", "q8_0_matvec_r8"),
+        .rms_norm_mul_1 = load("rms_norm.metal", "rms_norm_mul_1"),
+        .rms_norm_mul_8 = load("rms_norm.metal", "rms_norm_mul_8"),
         .matmul_q8_0 = load("matmul.metal", "matmul_q8_0"),
         .matmul_bf16 = load("matmul.metal", "matmul_bf16"),
         .matmul_f32 = load("matmul.metal", "matmul_f32"),
