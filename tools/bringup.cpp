@@ -629,10 +629,6 @@ struct Pipelines {
 void encode_hc_mix(Encoder &enc, const Pipelines &p, const HcMixWeights &w, MTL::Buffer *streams,
                    const HcMixBuffers &b, float eps) {
     const HcMixArgs args{kEmbd, kStreams, kLowRank, kLowRank + w.n_inject, eps};
-    const auto groups = [](std::uint32_t rows) {
-        return MTL::Size((rows + kSimdGroups - 1) / kSimdGroups, 1, 1);
-    };
-    const MTL::Size per_group(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1);
 
     enc.group("blends");
     // norm, each stream normalised on its own, and hc_norm, times each stream's gamma. One
@@ -655,7 +651,7 @@ void encode_hc_mix(Encoder &enc, const Pipelines &p, const HcMixWeights &w, MTL:
     enc.setBuffer(b.lo_inject, 0, 2);
     enc.setBuffer(b.lo, 0, 3);
     enc.setBytes(&args, sizeof(args), 4);
-    enc.dispatchThreadgroups(groups(args.n_down), per_group);
+    enc.dispatchThreadgroups(MTL::Size(args.n_down, 1, 1), MTL::Size(kSimdWidth, 1, 1));
 
     // hc_gate, back up to 8192, and hc_mixed, each stream times sigmoid(its gate), then the mean
     // of the streams.
@@ -666,7 +662,8 @@ void encode_hc_mix(Encoder &enc, const Pipelines &p, const HcMixWeights &w, MTL:
     enc.setBuffer(b.gate, 0, 3);
     enc.setBuffer(b.mixed, 0, 4);
     enc.setBytes(&args, sizeof(args), 5);
-    enc.dispatchThreadgroups(groups(kEmbd), per_group);
+    enc.dispatchThreadgroups(MTL::Size(kEmbd / kSimdGroups, 1, 1),
+                             MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
 }
 
 // The blend that reads the streams next, whose norm encode_hc_post does along with its own step.

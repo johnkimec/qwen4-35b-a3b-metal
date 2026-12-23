@@ -99,27 +99,25 @@ struct RowBf16 {
 };
 
 // Step 2. low = down x hc_norm / n_streams. The first n_low numbers are lo, the rest hc_inject, and
-// lo also goes through silu. One SIMD group per row.
+// lo also goes through silu. One threadgroup of one SIMD group per row.
+// note(johnkimec): a row is long (8192 weights) and there are only 260, so the last rows decide the
+// time. in groups of 4 rows, one of the 32 cores got 3 groups and the others 2. rows of their own
+// and 4 parts per turn instead of 8 took the 80 blends' hc_down from 1.39 to 1.16 ms per token
+// (Dec 22).
 template <typename Row>
 kernel void hc_down(device const char* w      [[buffer(0)]],
                     device const float4* x    [[buffer(1)]],
                     device float* low         [[buffer(2)]],
                     device float* lo_silu     [[buffer(3)]],
                     constant HcMixArgs& a     [[buffer(4)]],
-                    uint group [[threadgroup_position_in_grid]],
-                    uint sg    [[simdgroup_index_in_threadgroup]],
-                    uint n_sg  [[simdgroups_per_threadgroup]],
-                    uint lane  [[thread_index_in_simdgroup]]) {
-    const uint row = group * n_sg + sg;
-    if (row >= a.n_down) {
-        return;
-    }
+                    uint row  [[threadgroup_position_in_grid]],
+                    uint lane [[thread_index_in_simdgroup]]) {
     const uint n_in = a.n_embd * a.n_streams;
     device const char* wr = w + ulong(row) * Row::row_bytes(n_in);
     float acc = 0.0f;
-    // 8 parts of 8 numbers per turn, 4 turns for 8192 numbers.
-    for (uint p0 = lane; p0 < n_in / 8; p0 += 8 * 32) {
-        UNROLL for (uint k = 0; k < 8; ++k) {
+    // 4 parts of 8 numbers per turn, 8 turns for 8192 numbers.
+    for (uint p0 = lane; p0 < n_in / 8; p0 += 4 * 32) {
+        UNROLL for (uint k = 0; k < 4; ++k) {
             const uint p = p0 + k * 32;
             acc += Row::part(wr, p, x[p * 2], x[p * 2 + 1]);
         }
