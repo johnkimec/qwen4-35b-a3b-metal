@@ -164,7 +164,11 @@ constexpr std::uint32_t kEltThreads = 256;
 constexpr std::uint32_t kSimdGroups = 4; // per matvec threadgroup
 constexpr std::uint32_t kSimdWidth = 32;
 constexpr std::uint32_t kMatmulGroups = 8; // SIMD groups per matmul threadgroup
-constexpr std::uint32_t kTileRows = 64;    // rows of an expert per threadgroup, q4k_experts_batch
+constexpr std::uint32_t kWideStep = 64;    // rows and tokens per matmul_wide threadgroup
+constexpr std::uint32_t kWideRows = 2048;  // fewest rows it is used for
+constexpr std::uint32_t kWideTokens = 128; // fewest tokens it is used for
+static_assert(kBatch % kWideStep == 0);
+constexpr std::uint32_t kTileRows = 64; // rows of an expert per threadgroup, q4k_experts_batch
 static_assert(kExpertFf % kTileRows == 0 && kEmbd % kTileRows == 0);
 constexpr std::uint32_t kExpertRows = 4; // rows of an expert per set, R in q4k_matvec_id
 constexpr std::uint32_t kAttnChunk = 32; // cells per SIMD group in qsa_attn
@@ -563,6 +567,8 @@ struct Pipelines {
     MTL::ComputePipelineState *matmul_q8_0;
     MTL::ComputePipelineState *matmul_bf16;
     MTL::ComputePipelineState *matmul_f32;
+    MTL::ComputePipelineState *matmul_q8_0_wide;
+    MTL::ComputePipelineState *matmul_bf16_wide;
     MTL::ComputePipelineState *embed_batch;
     MTL::ComputePipelineState *hc_low_batch;
     MTL::ComputePipelineState *hc_mix_batch;
@@ -1787,16 +1793,34 @@ class BatchEncoder {
         using qwen4::gguf::Type;
         const MatvecArgs args{static_cast<std::uint32_t>(w.ne[0]),
                               static_cast<std::uint32_t>(w.ne[1])};
-        enc_.setComputePipelineState(w.type == Type::Q8_0   ? p_.matmul_q8_0
-                                     : w.type == Type::BF16 ? p_.matmul_bf16
-                                                            : p_.matmul_f32);
         weights_.bind(enc_, w, 0);
-        enc_.setBuffer(x, 0, 1);
-        enc_.setBuffer(y, 0, 2);
         enc_.setBytes(&args, sizeof(args), 3);
-        enc_.dispatchThreadgroups(MTL::Size((args.n_rows + kSimdWidth - 1) / kSimdWidth,
-                                            (n_ + kBatchStep - 1) / kBatchStep, 1),
-                                  MTL::Size(NS::UInteger{kMatmulGroups} * kSimdWidth, 1, 1));
+        // grid is threadgroups along the rows and along the tokens, from token first on.
+        const auto dispatch = [&](MTL::ComputePipelineState *pso, std::uint32_t first,
+                                  MTL::Size grid, NS::UInteger simd_groups) {
+            enc_.setComputePipelineState(pso);
+            enc_.setBuffer(x, std::size_t{first} * args.n_in * sizeof(float), 1);
+            enc_.setBuffer(y, std::size_t{first} * args.n_rows * sizeof(float), 2);
+            enc_.dispatchThreadgroups(grid, MTL::Size(simd_groups * kSimdWidth, 1, 1));
+        };
+        // matmul_wide takes the tokens in steps of 64. matmul takes all of a small batch or matrix,
+        // and the rest if that is one step of 32.
+        const bool wide = w.type != Type::F32 && args.n_rows >= kWideRows &&
+                          args.n_rows % kWideStep == 0 && n_ >= kWideTokens;
+        const std::uint32_t n_wide = wide ? (n_ + kBatchStep - 1) / kWideStep : 0;
+        if (n_wide > 0) {
+            dispatch(w.type == Type::Q8_0 ? p_.matmul_q8_0_wide : p_.matmul_bf16_wide, 0,
+                     MTL::Size(args.n_rows / kWideStep, n_wide, 1), kSimdGroups);
+        }
+        if (const std::uint32_t first = n_wide * kWideStep; first < n_) {
+            dispatch(w.type == Type::Q8_0   ? p_.matmul_q8_0
+                     : w.type == Type::BF16 ? p_.matmul_bf16
+                                            : p_.matmul_f32,
+                     first,
+                     MTL::Size((args.n_rows + kSimdWidth - 1) / kSimdWidth,
+                               (n_ - first + kBatchStep - 1) / kBatchStep, 1),
+                     kMatmulGroups);
+        }
     }
 
     // RMS norm of each group of dim numbers, n_groups in all.
@@ -2615,6 +2639,8 @@ int run_bringup(int argc, char **argv) {
         .matmul_q8_0 = load("matmul.metal", "matmul_q8_0"),
         .matmul_bf16 = load("matmul.metal", "matmul_bf16"),
         .matmul_f32 = load("matmul.metal", "matmul_f32"),
+        .matmul_q8_0_wide = load("matmul.metal", "matmul_q8_0_wide"),
+        .matmul_bf16_wide = load("matmul.metal", "matmul_bf16_wide"),
         .embed_batch = load("embed.metal", "embed_batch"),
         .hc_low_batch = load("hc.metal", "hc_low_batch"),
         .hc_mix_batch = load("hc.metal", "hc_mix_batch"),
