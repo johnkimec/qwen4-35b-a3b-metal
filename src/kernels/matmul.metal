@@ -153,10 +153,14 @@ kernel void matmul(device const char* w     [[buffer(0)]],
 // 4.2 ms per batch of 512 tokens instead of 4.9. a matrix with few rows gives too few threadgroups
 // for the 32 cores this way, the 260 rows of a blend take 1.7 times as long as with matmul.
 // note(johnkimec): the threadgroup shape is that of kernel_mul_mm (mul_mm.metal in ggml-metal).
-// note(johnkimec): the columns are summed in the same 8 stretches as in matmul, one after the other
-// here, and the stretches are added in the same order. so both give the same bits, and a batch of
-// any length may use either. one sum over all columns would be faster but rounds differently.
-template <typename Row>
+// note(johnkimec): with kStretches 8 the columns are summed in the same 8 stretches as in matmul,
+// one after the other here, and the stretches are added in the same order. so both give the same
+// bits. kStretches 1 sums all columns in one go, which is 1.3 times as fast and rounds differently.
+// which tokens get this kernel depends on the batch length, and with 1 so do the last bits.
+// note(johnkimec): 1 only up to 512 columns (kOneSumCols in tools/bringup.cpp), where it is rel
+// 3e-7 to 4e-7 off matmul. with 2048 and 4096 columns it is 8e-7 to 1e-6 off, and the indexer keys
+// of the tiny model then fail batch-check (rel 1.1e-4, limit 1e-4).
+template <typename Row, uint kStretches>
 kernel void matmul_wide(device const char* w   [[buffer(0)]],
                         device const float* x  [[buffer(1)]],
                         device float* y        [[buffer(2)]],
@@ -164,10 +168,9 @@ kernel void matmul_wide(device const char* w   [[buffer(0)]],
                         uint2 group [[threadgroup_position_in_grid]],
                         uint tid    [[thread_index_in_threadgroup]],
                         uint sg     [[simdgroup_index_in_threadgroup]]) {
-    constexpr uint kStep = 64;     // rows and tokens
-    constexpr uint kN = 32;        // columns per turn
-    constexpr uint kStretches = 8; // as kSg in matmul
-    constexpr uint kFetch = 4;     // float4s of x per thread and turn
+    constexpr uint kStep = 64; // rows and tokens
+    constexpr uint kN = 32;    // columns per turn
+    constexpr uint kFetch = 4; // float4s of x per thread and turn
     // Both in 8x8 blocks of 64 numbers, by columns first, then by rows or tokens.
     threadgroup float ws[kStep * kN];
     threadgroup float4 xs[kStep * kN / 4];
@@ -251,6 +254,8 @@ template [[host_name("matmul_q8_0")]] kernel matmul_t matmul<RowQ8_0>;
 template [[host_name("matmul_bf16")]] kernel matmul_t matmul<RowBf16>;
 template [[host_name("matmul_f32")]] kernel matmul_t matmul<RowF32>;
 
-typedef decltype(matmul_wide<RowQ8_0>) matmul_wide_t;
-template [[host_name("matmul_q8_0_wide")]] kernel matmul_wide_t matmul_wide<RowQ8_0>;
-template [[host_name("matmul_bf16_wide")]] kernel matmul_wide_t matmul_wide<RowBf16>;
+typedef decltype(matmul_wide<RowQ8_0, 8>) matmul_wide_t;
+template [[host_name("matmul_q8_0_wide")]] kernel matmul_wide_t matmul_wide<RowQ8_0, 8>;
+template [[host_name("matmul_bf16_wide")]] kernel matmul_wide_t matmul_wide<RowBf16, 8>;
+template [[host_name("matmul_q8_0_wide_one_sum")]] kernel matmul_wide_t matmul_wide<RowQ8_0, 1>;
+template [[host_name("matmul_bf16_wide_one_sum")]] kernel matmul_wide_t matmul_wide<RowBf16, 1>;

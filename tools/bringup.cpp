@@ -170,7 +170,8 @@ constexpr std::uint32_t kWideStep = 64;    // rows and tokens per matmul_wide th
 constexpr std::uint32_t kWideRows = 2048;  // fewest rows it is used for
 constexpr std::uint32_t kWideTokens = 128; // fewest tokens it is used for
 static_assert(kBatch % kWideStep == 0);
-constexpr std::uint32_t kTileRows = 64; // rows of an expert per threadgroup, q4k_experts_batch
+constexpr std::uint32_t kOneSumCols = 512; // most columns matmul_wide sums in one go
+constexpr std::uint32_t kTileRows = 64;    // rows of an expert per threadgroup, q4k_experts_batch
 static_assert(kExpertFf % kTileRows == 0 && kEmbd % kTileRows == 0);
 constexpr std::uint32_t kExpertRows = 4; // rows of an expert per set, R in q4k_matvec_id
 constexpr std::uint32_t kAttnChunk = 32; // cells per SIMD group in qsa_attn
@@ -579,6 +580,8 @@ struct Pipelines {
     MTL::ComputePipelineState *matmul_f32;
     MTL::ComputePipelineState *matmul_q8_0_wide;
     MTL::ComputePipelineState *matmul_bf16_wide;
+    MTL::ComputePipelineState *matmul_q8_0_wide_one_sum;
+    MTL::ComputePipelineState *matmul_bf16_wide_one_sum;
     MTL::ComputePipelineState *embed_batch;
     MTL::ComputePipelineState *hc_low_batch;
     MTL::ComputePipelineState *hc_mix_batch;
@@ -1847,7 +1850,12 @@ class BatchEncoder {
                           args.n_rows % kWideStep == 0 && n_ >= kWideTokens;
         const std::uint32_t n_wide = wide ? (n_ + kBatchStep - 1) / kWideStep : 0;
         if (n_wide > 0) {
-            dispatch(w.type == Type::Q8_0 ? p_.matmul_q8_0_wide : p_.matmul_bf16_wide, 0,
+            const bool one_sum = args.n_in <= kOneSumCols;
+            MTL::ComputePipelineState *q8_0 =
+                one_sum ? p_.matmul_q8_0_wide_one_sum : p_.matmul_q8_0_wide;
+            MTL::ComputePipelineState *bf16 =
+                one_sum ? p_.matmul_bf16_wide_one_sum : p_.matmul_bf16_wide;
+            dispatch(w.type == Type::Q8_0 ? q8_0 : bf16, 0,
                      MTL::Size(args.n_rows / kWideStep, n_wide, 1), kSimdGroups);
         }
         if (const std::uint32_t first = n_wide * kWideStep; first < n_) {
@@ -2715,6 +2723,8 @@ int run_bringup(int argc, char **argv) {
         .matmul_f32 = load("matmul.metal", "matmul_f32"),
         .matmul_q8_0_wide = load("matmul.metal", "matmul_q8_0_wide"),
         .matmul_bf16_wide = load("matmul.metal", "matmul_bf16_wide"),
+        .matmul_q8_0_wide_one_sum = load("matmul.metal", "matmul_q8_0_wide_one_sum"),
+        .matmul_bf16_wide_one_sum = load("matmul.metal", "matmul_bf16_wide_one_sum"),
         .embed_batch = load("embed.metal", "embed_batch"),
         .hc_low_batch = load("hc.metal", "hc_low_batch"),
         .hc_mix_batch = load("hc.metal", "hc_mix_batch"),
