@@ -164,6 +164,8 @@ constexpr std::uint32_t kEltThreads = 256;
 constexpr std::uint32_t kSimdGroups = 4; // per matvec threadgroup
 constexpr std::uint32_t kSimdWidth = 32;
 constexpr std::uint32_t kMatmulGroups = 8; // SIMD groups per matmul threadgroup
+constexpr std::uint32_t kGdnRows = 8;      // state rows per SIMD group, gdn_recurrent_batch
+static_assert(kHeadDim % kGdnRows == 0);
 constexpr std::uint32_t kWideStep = 64;    // rows and tokens per matmul_wide threadgroup
 constexpr std::uint32_t kWideRows = 2048;  // fewest rows it is used for
 constexpr std::uint32_t kWideTokens = 128; // fewest tokens it is used for
@@ -1953,7 +1955,7 @@ class BatchEncoder {
         enc_.setBuffer(state.gdn_state, 0, 4);
         enc_.setBuffer(b_.gdn_out, 0, 5);
         enc_.setBytes(&recurrent_args, sizeof(recurrent_args), 6);
-        enc_.dispatchThreadgroups(MTL::Size(kInner / kSimdGroups, 1, 1),
+        enc_.dispatchThreadgroups(MTL::Size(kInner / kGdnRows / kSimdGroups, 1, 1),
                                   MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
 
         norm(b_.gdn_out, b_.gdn_out, n_ * kVHeads, kHeadDim, t_.eps);

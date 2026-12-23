@@ -248,8 +248,11 @@ struct RecurrentBatchArgs {
     float scale;    // 1 / sqrt(head size)
 };
 
-// gdn_recurrent. qk holds a token's q heads, then its k heads. The SIMD group of a state row reads
-// the row once, takes the tokens in order and writes it back once.
+// gdn_recurrent. qk holds a token's q heads, then its k heads. A SIMD group reads 8 rows of one
+// head's state once, takes the tokens in order and writes the rows back once.
+// note(johnkimec): every token needs its two sums over the lanes before the next can start. with 1
+// row per SIMD group that waiting was most of the time, 48 ms per batch of 512 tokens instead of
+// 25. the rows of a head also share q, k and the gates, which are read once for 8 rows now.
 kernel void gdn_recurrent_batch(device const float4* qk   [[buffer(0)]],
                                 device const float* v     [[buffer(1)]],
                                 device const float* gate  [[buffer(2)]],
@@ -262,39 +265,61 @@ kernel void gdn_recurrent_batch(device const float4* qk   [[buffer(0)]],
                                 uint n_sg [[simdgroups_per_threadgroup]],
                                 uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint kDim = 128;
-    const uint row = tg * n_sg + sg;
+    constexpr uint kRows = 8; // as kGdnRows in tools/bringup.cpp
+    constexpr uint kTokens = 2; // read before the first is used, more need too many registers
+    const uint row = (tg * n_sg + sg) * kRows;
     const uint h = row / kDim;
     const uint q4 = a.n_k_heads * (kDim / 4); // float4s of all q heads, k follows
     device const float4* qh = qk + (h % a.n_k_heads) * (kDim / 4) + lane;
-    float4 m = state[ulong(row) * (kDim / 4) + lane];
-    for (uint t0 = 0; t0 < a.n_tokens; t0 += kAhead) {
-        float4 q[kAhead];
-        float4 k[kAhead];
-        float vt[kAhead];
-        float decay[kAhead];
-        float write[kAhead];
-        UNROLL for (uint i = 0; i < kAhead; ++i) {
+    float4 m[kRows];
+    UNROLL for (uint r = 0; r < kRows; ++r) {
+        m[r] = state[ulong(row + r) * (kDim / 4) + lane];
+    }
+    for (uint t0 = 0; t0 < a.n_tokens; t0 += kTokens) {
+        float4 q[kTokens];
+        float4 k[kTokens];
+        float vt[kTokens][kRows];
+        float decay[kTokens];
+        float write[kTokens];
+        UNROLL for (uint i = 0; i < kTokens; ++i) {
             const uint t = t0 + i;
             q[i] = qh[t * 2 * q4];
             k[i] = qh[t * 2 * q4 + q4];
-            vt[i] = v[t * a.n_heads * kDim + row];
+            UNROLL for (uint r = 0; r < kRows; ++r) {
+                vt[i][r] = v[t * a.n_heads * kDim + row + r];
+            }
             decay[i] = gate[t * a.n_heads + h];
             write[i] = beta[t * a.n_heads + h];
         }
-        UNROLL for (uint i = 0; i < kAhead; ++i) {
+        UNROLL for (uint i = 0; i < kTokens; ++i) {
             if (t0 + i >= a.n_tokens) {
                 break;
             }
-            m *= exp(decay[i]);
-            const float d = (vt[i] - simd_sum(dot(m, k[i]))) * write[i];
-            m += k[i] * d;
-            const float o = simd_sum(dot(m, q[i]));
-            if (lane == 0) {
-                out[(t0 + i) * a.n_heads * kDim + row] = o * a.scale;
+            const float keep = exp(decay[i]);
+            float d[kRows];
+            float o[kRows];
+            UNROLL for (uint r = 0; r < kRows; ++r) {
+                m[r] *= keep;
+                d[r] = dot(m[r], k[i]);
+            }
+            UNROLL for (uint r = 0; r < kRows; ++r) {
+                d[r] = (vt[i][r] - simd_sum(d[r])) * write[i];
+            }
+            UNROLL for (uint r = 0; r < kRows; ++r) {
+                m[r] += k[i] * d[r];
+                o[r] = dot(m[r], q[i]);
+            }
+            UNROLL for (uint r = 0; r < kRows; ++r) {
+                o[r] = simd_sum(o[r]) * a.scale;
+            }
+            if (lane < kRows) {
+                out[(t0 + i) * a.n_heads * kDim + row + lane] = o[lane];
             }
         }
     }
-    state[ulong(row) * (kDim / 4) + lane] = m;
+    UNROLL for (uint r = 0; r < kRows; ++r) {
+        state[ulong(row + r) * (kDim / 4) + lane] = m[r];
+    }
 }
 
 // Same layout as OutGateBatchArgs in tools/bringup.cpp.
