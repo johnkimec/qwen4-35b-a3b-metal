@@ -14,6 +14,7 @@ import os
 import pty
 import re
 import select
+import signal
 import struct
 import subprocess
 import sys
@@ -214,6 +215,23 @@ def main() -> None:
     drawn = [piped(args.chat, args.model, message, "--seed", seed) for seed in ("1", "1", "2")]
     check(drawn[0] == drawn[1], "the same seed gives the same answer")
     check(greedy != drawn[0] != drawn[2], "another seed another one")
+
+    # note(johnkimec): more messages wait in the pipe, so a program that only stopped the answer
+    # would go on with the next one.
+    with subprocess.Popen(
+        [args.chat, args.model, "--temp", "0"], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    ) as p:
+        assert p.stdin is not None and p.stdout is not None
+        p.stdin.write(b"Hello\n" * 3)
+        p.stdin.flush()
+        p.stdout.read(500)
+        p.send_signal(signal.SIGINT)
+        try:
+            code = p.wait(5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            code = None
+        check(code == -signal.SIGINT, "with piped input Ctrl-C ends the program")
     print("chat-terminal-check PASS")
 
 

@@ -452,7 +452,10 @@ int run(std::span<char *const> args) {
 
     // note(johnkimec): libedit reads UTF-8 only if the locale says so.
     std::setlocale(LC_CTYPE, "UTF-8");
-    catch_interrupt();
+    const bool terminal = isatty(STDIN_FILENO) != 0 && isatty(STDOUT_FILENO) != 0;
+    if (terminal) {
+        catch_interrupt();
+    } // else Ctrl-C ends the program, as it does for any other in a pipe
     Chat chat(engine, tokenizer, format, opts->system, opts->thinking,
               sampler ? &*sampler : nullptr);
     std::printf("Loaded in %.1f s. Thinking is %s, temperature %g", load_s.count(),
@@ -461,7 +464,7 @@ int run(std::span<char *const> args) {
         std::printf(", top-k %u, top-p %g, seed %u", sampling.top_k, sampling.top_p, sampling.seed);
     }
     std::printf(". /help lists the commands.\n");
-    loop(chat, isatty(STDIN_FILENO) != 0 && isatty(STDOUT_FILENO) != 0);
+    loop(chat, terminal);
     return 0;
 }
 
