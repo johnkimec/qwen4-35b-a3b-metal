@@ -228,7 +228,10 @@ struct GateArgs {
 
 // Same layout as ConvArgs in deltanet.metal.
 struct ConvArgs {
-    std::uint32_t n_channels;
+    std::uint32_t n_qk;
+    std::uint32_t head_dim;
+    float eps;
+    float s;
 };
 
 // Same layout as RecurrentArgs in deltanet.metal.
@@ -240,8 +243,8 @@ struct RecurrentArgs {
 
 // Same layout as OutGateArgs in deltanet.metal.
 struct OutGateArgs {
-    std::uint32_t n;
     std::uint32_t head_dim;
+    float eps;
 };
 
 // Same layout as RouterArgs in ffn.metal.
@@ -551,9 +554,9 @@ struct Pipelines {
     MTL::ComputePipelineState *hc_up_mix_bf16;
     MTL::ComputePipelineState *bf16_matvec;
     MTL::ComputePipelineState *gdn_gates;
-    MTL::ComputePipelineState *gdn_conv;
+    MTL::ComputePipelineState *gdn_conv_norm;
     MTL::ComputePipelineState *gdn_recurrent;
-    MTL::ComputePipelineState *gdn_out_gate;
+    MTL::ComputePipelineState *gdn_norm_gate;
     MTL::ComputePipelineState *hc_post;
     MTL::ComputePipelineState *hc_post_norm;
     MTL::ComputePipelineState *swiglu;
@@ -1194,15 +1197,13 @@ void encode_deltanet(Encoder &enc, const Pipelines &p, const Weights &weights,
     MTL::Buffer *x = layer.attn_mix.mixed;
     MTL::Buffer *y = layer.block_out;
     const GateArgs gate_args{kVHeads};
-    const ConvArgs conv_args{kQkv};
     // note(johnkimec): llama.cpp's L2 norm is rms_norm with eps / 128 then times 1 / sqrt(128)
     // (build_gdn_l2_norm in src/models/models.h), which is x / sqrt(sum(x^2) + eps).
-    const NormArgs l2_args{kHeadDim, eps / static_cast<float>(kHeadDim)};
-    const EltArgs l2_scale_args{kQk, 1.0F / std::sqrt(static_cast<float>(kHeadDim))};
+    const ConvArgs conv_args{kQk, kHeadDim, eps / static_cast<float>(kHeadDim),
+                             1.0F / std::sqrt(static_cast<float>(kHeadDim))};
     const RecurrentArgs recurrent_args{kVHeads, kKHeads,
                                        1.0F / std::sqrt(static_cast<float>(kHeadDim))};
-    const NormArgs head_norm_args{kHeadDim, eps};
-    const OutGateArgs out_gate_args{kInner, kHeadDim};
+    const OutGateArgs out_gate_args{kHeadDim, eps};
 
     enc.group("DeltaNet projections");
     // DeltaNet projections. q, k, v and z from one Q8_0 matvec, beta and alpha from one BF16
@@ -1222,28 +1223,18 @@ void encode_deltanet(Encoder &enc, const Pipelines &p, const Weights &weights,
     enc.setBytes(&gate_args, sizeof(gate_args), 6);
     dispatch_elementwise(enc, kVHeads);
 
-    // conv_output_raw-N and conv_output_silu-N from the conv window, which moves on by one.
-    enc.setComputePipelineState(p.gdn_conv);
+    // conv_output_raw-N and conv_output_silu-N from the conv window, which moves on by one. Then
+    // q_conv_predelta-N and k_conv_predelta-N, each q and k head scaled to unit length. q and k
+    // are the first 32 of the 64 heads.
+    enc.setComputePipelineState(p.gdn_conv_norm);
     enc.setBuffer(b.qkvz, 0, 0);
     weights.bind(enc, *w.conv, 1);
     enc.setBuffer(b.conv_state, 0, 2);
     enc.setBuffer(b.conv_raw, 0, 3);
     enc.setBuffer(b.conv_out, 0, 4);
-    enc.setBytes(&conv_args, sizeof(conv_args), 5);
-    dispatch_elementwise(enc, kQkv);
-
-    // q_conv_predelta-N and k_conv_predelta-N: each q and k head scaled to unit length. q and
-    // k sit next to each other, so one dispatch covers all 32 heads.
-    enc.setComputePipelineState(p.rms_norm);
-    enc.setBuffer(b.conv_out, 0, 0);
-    enc.setBuffer(b.qk_norm, 0, 1);
-    enc.setBytes(&l2_args, sizeof(l2_args), 2);
-    enc.dispatchThreadgroups(MTL::Size(kQk / kHeadDim, 1, 1), MTL::Size(kHeadDim, 1, 1));
-    enc.setComputePipelineState(p.scale);
-    enc.setBuffer(b.qk_norm, 0, 0);
-    enc.setBuffer(b.qk_norm, 0, 1);
-    enc.setBytes(&l2_scale_args, sizeof(l2_scale_args), 2);
-    dispatch_elementwise(enc, kQk);
+    enc.setBuffer(b.qk_norm, 0, 5);
+    enc.setBytes(&conv_args, sizeof(conv_args), 6);
+    enc.dispatchThreadgroups(MTL::Size(kQkv / kHeadDim, 1, 1), MTL::Size(kHeadDim, 1, 1));
 
     // attn_output-N and the state moved on in place (new_state-N). One SIMD group per state
     // row, 32 heads x 128 rows.
@@ -1259,21 +1250,16 @@ void encode_deltanet(Encoder &enc, const Pipelines &p, const Weights &weights,
     enc.dispatchThreadgroups(MTL::Size(kInner / kSimdGroups, 1, 1),
                              MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
 
-    // norm-N.1: each head of attn_output RMS-normed on its own.
-    enc.setComputePipelineState(p.rms_norm);
+    // norm-N.1, each head of attn_output RMS-normed on its own, and final_output-N, that times
+    // ssm_norm, times sigmoid(z).
+    enc.setComputePipelineState(p.gdn_norm_gate);
     enc.setBuffer(b.attn_out, 0, 0);
-    enc.setBuffer(b.attn_norm, 0, 1);
-    enc.setBytes(&head_norm_args, sizeof(head_norm_args), 2);
-    enc.dispatchThreadgroups(MTL::Size(kVHeads, 1, 1), MTL::Size(kHeadDim, 1, 1));
-
-    // final_output-N: times ssm_norm, times sigmoid(z).
-    enc.setComputePipelineState(p.gdn_out_gate);
-    enc.setBuffer(b.attn_norm, 0, 0);
     weights.bind(enc, *w.ssm_norm, 1);
     enc.setBuffer(b.qkvz, std::size_t{kQkv} * sizeof(float), 2);
-    enc.setBuffer(b.final_out, 0, 3);
-    enc.setBytes(&out_gate_args, sizeof(out_gate_args), 4);
-    dispatch_elementwise(enc, kInner);
+    enc.setBuffer(b.attn_norm, 0, 3);
+    enc.setBuffer(b.final_out, 0, 4);
+    enc.setBytes(&out_gate_args, sizeof(out_gate_args), 5);
+    enc.dispatchThreadgroups(MTL::Size(kVHeads, 1, 1), MTL::Size(kHeadDim, 1, 1));
 
     enc.group("DeltaNet projections");
     // linear_attn_out-N: back to the hidden size.
@@ -2750,9 +2736,9 @@ int run_bringup(int argc, char **argv) {
         .hc_up_mix_bf16 = load("hc.metal", "hc_up_mix_bf16"),
         .bf16_matvec = load("bf16_matvec.metal", "bf16_matvec_r1"),
         .gdn_gates = load("deltanet.metal", "gdn_gates"),
-        .gdn_conv = load("deltanet.metal", "gdn_conv"),
+        .gdn_conv_norm = load("deltanet.metal", "gdn_conv_norm"),
         .gdn_recurrent = load("deltanet.metal", "gdn_recurrent"),
-        .gdn_out_gate = load("deltanet.metal", "gdn_out_gate"),
+        .gdn_norm_gate = load("deltanet.metal", "gdn_norm_gate"),
         .hc_post = load("hc.metal", "hc_post"),
         .hc_post_norm = load("hc.metal", "hc_post_norm"),
         .swiglu = load("elementwise.metal", "swiglu_f32"),

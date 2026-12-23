@@ -52,28 +52,62 @@ kernel void gdn_gates(device const float* ba       [[buffer(0)]],
     gate[h] = sp * ssm_a[h];
 }
 
+// note(johnkimec): keeps the compiler from merging this product with the ones around it, which
+// would round differently from llama.cpp's separate steps.
+#pragma METAL fp math_mode(safe)
+static inline float times(float x, float s) {
+    return x * s;
+}
+#pragma METAL fp math_mode(fast)
+
+// 1 / sqrt(mean(v^2) + eps) over a head of dim numbers, one thread per number. The same sums in the
+// same order as rms_norm in rms_norm.metal. partial holds one number per SIMD group.
+static inline float head_scale(float v, uint dim, float eps, threadgroup float* partial, uint sg,
+                               uint n_sg, uint lane) {
+    const float sum = simd_sum(v * v);
+    if (lane == 0) {
+        partial[sg] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (uint s = 0; s < n_sg; ++s) {
+        total += partial[s];
+    }
+    return 1.0f / sqrt(total / float(dim) + eps);
+}
+
 // Same layout as ConvArgs in tools/bringup.cpp.
 struct ConvArgs {
-    uint n_channels; // q, k and v channels
+    uint n_qk;     // q and k channels, the first ones, which are scaled to unit length
+    uint head_dim; // channels per head
+    float eps;     // of the RMS norm
+    float s;       // 1 / sqrt(head_dim), makes the RMS norm a unit length
 };
 
 // The short causal convolution over the last 4 inputs of each channel c, then silu.
 //   raw[c] = state[c][0] w[c][0] + state[c][1] w[c][1] + state[c][2] w[c][2] + x[c] w[c][3]
 //   out[c] = silu(raw[c])
 // state holds the 3 inputs before this token per channel, oldest first, and is moved on by one
-// in place (the oldest drops out, x[c] goes in last). w is ssm_conv1d, 4 taps per channel. One
-// thread per channel, so each thread owns its state row.
+// in place (the oldest drops out, x[c] goes in last). w is ssm_conv1d, 4 taps per channel. Then
+// every q and k head of out scaled to unit length, unit = out / sqrt(sum(out^2) + eps x head_dim).
+// One threadgroup per head and one thread per channel, so each thread owns its state row.
 // note(johnkimec): the taps are summed in order from the oldest, as ggml's CPU ssm_conv does.
-kernel void gdn_conv(device const float* x     [[buffer(0)]],
-                     device const float* w     [[buffer(1)]],
-                     device float* state       [[buffer(2)]],
-                     device float* raw         [[buffer(3)]],
-                     device float* out         [[buffer(4)]],
-                     constant ConvArgs& a      [[buffer(5)]],
-                     uint c [[thread_position_in_grid]]) {
-    if (c >= a.n_channels) {
-        return;
-    }
+// note(johnkimec): conv, norm and scale in one step instead of three, since each step waits for the
+// one before. with gdn_norm_gate the 30 recurrences of a token took 0.73 ms, not 0.92 (Dec 22).
+kernel void gdn_conv_norm(device const float* x     [[buffer(0)]],
+                          device const float* w     [[buffer(1)]],
+                          device float* state       [[buffer(2)]],
+                          device float* raw         [[buffer(3)]],
+                          device float* out         [[buffer(4)]],
+                          device float* unit        [[buffer(5)]],
+                          constant ConvArgs& a      [[buffer(6)]],
+                          uint head [[threadgroup_position_in_grid]],
+                          uint tid  [[thread_index_in_threadgroup]],
+                          uint sg   [[simdgroup_index_in_threadgroup]],
+                          uint n_sg [[simdgroups_per_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partial[32];
+    const uint c = head * a.head_dim + tid;
     device float* s = state + ulong(c) * 3;
     device const float* wc = w + ulong(c) * 4;
     const float s0 = s[0];
@@ -85,11 +119,17 @@ kernel void gdn_conv(device const float* x     [[buffer(0)]],
     sum += s1 * wc[1];
     sum += s2 * wc[2];
     sum += xc * wc[3];
+    const float v = sum / (1.0f + exp(-sum));
     raw[c] = sum;
-    out[c] = sum / (1.0f + exp(-sum));
+    out[c] = v;
     s[0] = s1;
     s[1] = s2;
     s[2] = xc;
+    if (c >= a.n_qk) {
+        return;
+    }
+    const float scale = head_scale(v, a.head_dim, a.eps, partial, sg, n_sg, lane);
+    unit[c] = times(times(v, scale), a.s);
 }
 
 // Same layout as RecurrentArgs in tools/bringup.cpp.
@@ -149,24 +189,34 @@ kernel void gdn_recurrent(device const float* q     [[buffer(0)]],
 
 // Same layout as OutGateArgs in tools/bringup.cpp.
 struct OutGateArgs {
-    uint n;        // numbers, all heads
     uint head_dim; // numbers per head, the length of w
+    float eps;     // of the RMS norm
 };
 
-// y[i] = x[i] x w[i % head_dim] x sigmoid(z[i]), the gated norm's weight and output gate. x is the
-// RMS-normed attention output, w is ssm_norm (shared by every head). One thread per number.
+// Each head of the attention output x RMS-normed on its own (norm), then its weight and the output
+// gate, y[i] = norm[i] x w[i % head_dim] x sigmoid(z[i]). w is ssm_norm, shared by every head. One
+// threadgroup per head, one thread per number.
 // note(johnkimec): sigmoid, not silu. the one numerical change from Qwen3.5's DeltaNet
 // (build_norm_gated in llama.cpp's qwen4exp.cpp).
-kernel void gdn_out_gate(device const float* x [[buffer(0)]],
-                         device const float* w [[buffer(1)]],
-                         device const float* z [[buffer(2)]],
-                         device float* y       [[buffer(3)]],
-                         constant OutGateArgs& a [[buffer(4)]],
-                         uint i [[thread_position_in_grid]]) {
-    if (i >= a.n) {
-        return;
-    }
-    y[i] = (x[i] * w[i % a.head_dim]) * (1.0f / (1.0f + exp(-z[i])));
+kernel void gdn_norm_gate(device const float* x   [[buffer(0)]],
+                          device const float* w   [[buffer(1)]],
+                          device const float* z   [[buffer(2)]],
+                          device float* norm      [[buffer(3)]],
+                          device float* y         [[buffer(4)]],
+                          constant OutGateArgs& a [[buffer(5)]],
+                          uint head [[threadgroup_position_in_grid]],
+                          uint tid  [[thread_index_in_threadgroup]],
+                          uint sg   [[simdgroup_index_in_threadgroup]],
+                          uint n_sg [[simdgroups_per_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partial[32];
+    const uint i = head * a.head_dim + tid;
+    const float v = x[i];
+    const float wv = w[tid];
+    const float zv = z[i];
+    const float n = times(v, head_scale(v, a.head_dim, a.eps, partial, sg, n_sg, lane));
+    norm[i] = n;
+    y[i] = (n * wv) * (1.0f / (1.0f + exp(-zv)));
 }
 
 // The same steps for a batch of tokens. Every buffer but the states holds one token after the
@@ -201,8 +251,8 @@ struct ConvBatchArgs {
     uint x_stride;   // numbers per token in x
 };
 
-// gdn_conv, with q and k written to qk and v to a buffer of its own. One thread per channel takes
-// the tokens in order.
+// The conv of gdn_conv_norm, q and k written to qk and v to a buffer of its own. One thread per
+// channel takes the tokens in order.
 kernel void gdn_conv_batch(device const float* x      [[buffer(0)]],
                            device const float* w      [[buffer(1)]],
                            device float* state        [[buffer(2)]],
@@ -329,7 +379,7 @@ struct OutGateBatchArgs {
     uint z_stride; // numbers per token in z
 };
 
-// gdn_out_gate. One thread per number.
+// The weight and gate of gdn_norm_gate. One thread per number.
 kernel void gdn_out_gate_batch(device const float* x        [[buffer(0)]],
                                device const float* w        [[buffer(1)]],
                                device const float* z        [[buffer(2)]],
