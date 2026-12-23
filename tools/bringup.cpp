@@ -555,6 +555,7 @@ struct Pipelines {
     MTL::ComputePipelineState *gdn_recurrent;
     MTL::ComputePipelineState *gdn_out_gate;
     MTL::ComputePipelineState *hc_post;
+    MTL::ComputePipelineState *hc_post_norm;
     MTL::ComputePipelineState *swiglu;
     MTL::ComputePipelineState *f32_matvec;
     MTL::ComputePipelineState *shexp_gate;
@@ -610,6 +611,7 @@ struct Pipelines {
 };
 
 // build_hc_mix: the 4 residual streams in, the block's input (mixed) and the inject weights out.
+// streams is nullptr if the step before has left b.norm and b.hc_norm (encode_hc_post).
 void encode_hc_mix(Encoder &enc, const Pipelines &p, const HcMixWeights &w, MTL::Buffer *streams,
                    const HcMixBuffers &b, float eps) {
     const HcMixArgs args{kEmbd, kStreams, kLowRank, kLowRank + w.n_inject, eps};
@@ -621,13 +623,15 @@ void encode_hc_mix(Encoder &enc, const Pipelines &p, const HcMixWeights &w, MTL:
     enc.group("blends");
     // norm, each stream normalised on its own, and hc_norm, times each stream's gamma. One
     // 8192-number vector from here.
-    enc.setComputePipelineState(p.hc_norm);
-    enc.setBuffer(streams, 0, 0);
-    w.weights.bind(enc, w.gamma, 1);
-    enc.setBuffer(b.norm, 0, 2);
-    enc.setBuffer(b.hc_norm, 0, 3);
-    enc.setBytes(&args, sizeof(args), 4);
-    enc.dispatchThreadgroups(MTL::Size(kStreams, 1, 1), MTL::Size(kNormThreads, 1, 1));
+    if (streams != nullptr) {
+        enc.setComputePipelineState(p.hc_norm);
+        enc.setBuffer(streams, 0, 0);
+        w.weights.bind(enc, w.gamma, 1);
+        enc.setBuffer(b.norm, 0, 2);
+        enc.setBuffer(b.hc_norm, 0, 3);
+        enc.setBytes(&args, sizeof(args), 4);
+        enc.dispatchThreadgroups(MTL::Size(kStreams, 1, 1), MTL::Size(kNormThreads, 1, 1));
+    }
 
     // lo (rows 0 to 255) and hc_inject (rows 256 to 259), all times 1/4, and silu(lo).
     const bool q8_0 = w.up.type == qwen4::gguf::Type::Q8_0;
@@ -649,6 +653,46 @@ void encode_hc_mix(Encoder &enc, const Pipelines &p, const HcMixWeights &w, MTL:
     enc.setBuffer(b.mixed, 0, 4);
     enc.setBytes(&args, sizeof(args), 5);
     enc.dispatchThreadgroups(groups(kEmbd), per_group);
+}
+
+// The blend that reads the streams next, whose norm encode_hc_post does along with its own step.
+struct NextBlend {
+    const Tensor *gamma;
+    const HcMixBuffers *mix;
+};
+
+// The streams a layer reads, and what the steps around it do for each other.
+struct LayerLinks {
+    MTL::Buffer *in = nullptr; // the 4 streams (8192 floats), only read
+    bool normed = false;       // the layer before did the attention blend's norm
+    // The blend after this layer, if nothing changes the streams first.
+    std::optional<NextBlend> next;
+};
+
+// build_hc_combine: the block's output added into each stream, weighted by the 4 inject numbers of
+// the blend mix that fed the block. From in to out, and on to the norm of the next blend.
+void encode_hc_post(Encoder &enc, const Pipelines &p, const Weights &weights, MTL::Buffer *in,
+                    MTL::Buffer *block, const HcMixBuffers &mix, MTL::Buffer *out,
+                    const std::optional<NextBlend> &next, float eps) {
+    enc.group("blends");
+    enc.setComputePipelineState(next ? p.hc_post_norm : p.hc_post);
+    enc.setBuffer(in, 0, 0);
+    enc.setBuffer(block, 0, 1);
+    enc.setBuffer(mix.lo_inject, std::size_t{kLowRank} * sizeof(float), 2);
+    if (!next) {
+        const HcArgs args{kEmbd, kStreams};
+        enc.setBuffer(out, 0, 3);
+        enc.setBytes(&args, sizeof(args), 4);
+        dispatch_elementwise(enc, kHc);
+        return;
+    }
+    const HcMixArgs args{kEmbd, kStreams, kLowRank, 0, eps}; // n_low and n_down are not used
+    weights.bind(enc, *next->gamma, 3);
+    enc.setBuffer(out, 0, 4);
+    enc.setBuffer(next->mix->norm, 0, 5);
+    enc.setBuffer(next->mix->hc_norm, 0, 6);
+    enc.setBytes(&args, sizeof(args), 7);
+    enc.dispatchThreadgroups(MTL::Size(kStreams, 1, 1), MTL::Size(kNormThreads, 1, 1));
 }
 
 // The weights every layer has (both blends and the MoE FFN), looked up as blk.N.*. They point into
@@ -1133,13 +1177,14 @@ void encode_experts(Encoder &enc, const Pipelines &p, const Weights &weights, co
         MTL::Size(NS::UInteger{kSimdGroups} * kSimdWidth, 1, 1));
 }
 
-// The start of every layer: the attention blend, norm-N to hc_mixed-N. in is the 4 streams (8192
-// floats). The block reads b.attn_mix.mixed and writes b.block_out. The comments name the tensors
-// for layer N, with .1 and .2 for repeats in the layer.
+// The start of every layer: the attention blend, norm-N to hc_mixed-N. The block reads
+// b.attn_mix.mixed and writes b.block_out. The comments name the tensors for layer N, with .1 and
+// .2 for repeats in the layer.
 void encode_attn_blend(Encoder &enc, const Pipelines &p, const Weights &weights,
-                       const LayerWeights &w, const LayerBuffers &b, MTL::Buffer *in, float eps) {
+                       const LayerWeights &w, const LayerBuffers &b, const LayerLinks &links,
+                       float eps) {
     const HcMixWeights attn_mix_w{weights, *w.attn_gamma, *w.attn_down_inject, *w.attn_up};
-    encode_hc_mix(enc, p, attn_mix_w, in, b.attn_mix, eps);
+    encode_hc_mix(enc, p, attn_mix_w, links.normed ? nullptr : links.in, b.attn_mix, eps);
 }
 
 // The DeltaNet block (build_layer_attn_linear), from layer.attn_mix.mixed to layer.block_out.
@@ -1409,11 +1454,11 @@ void encode_qsa(Encoder &enc, const Pipelines &p, const Weights &weights, const 
 }
 
 // The rest of every layer: the block's hc_combine, the FFN blend, the MoE FFN and its hc_combine.
-// in is the layer's input streams. The result goes to b.out.
+// The result goes to b.out.
 void encode_layer_end(Encoder &enc, const Pipelines &p, const Weights &weights,
-                      const LayerWeights &w, const LayerBuffers &b, MTL::Buffer *in, float eps) {
+                      const LayerWeights &w, const LayerBuffers &b, const LayerLinks &links,
+                      float eps) {
     const HcMixWeights ffn_mix_w{weights, *w.ffn_gamma, *w.ffn_down_inject, *w.ffn_up};
-    const HcArgs post_args{kEmbd, kStreams};
     const EltArgs swiglu_args{kShexpFf, 0.0F};
     const EltArgs shexp_gate_args{kEmbd, 0.0F};
     const auto n_experts = static_cast<std::uint32_t>(w.router->ne[1]);
@@ -1421,19 +1466,11 @@ void encode_layer_end(Encoder &enc, const Pipelines &p, const Weights &weights,
     const EltArgs exp_swiglu_args{kExpertsUsed * kExpertFf, 0.0F};
     const CombineArgs combine_args{kEmbd, kExpertsUsed};
 
-    enc.group("blends");
-    // hc_combine-N: the block output added into each stream, weighted by hc_inject-N.
-    enc.setComputePipelineState(p.hc_post);
-    enc.setBuffer(in, 0, 0);
-    enc.setBuffer(b.block_out, 0, 1);
-    enc.setBuffer(b.attn_mix.lo_inject, std::size_t{kLowRank} * sizeof(float), 2);
-    enc.setBuffer(b.combined, 0, 3);
-    enc.setBytes(&post_args, sizeof(post_args), 4);
-    dispatch_elementwise(enc, kHc);
-
-    // The FFN blend on hc_combine-N: norm-N.2 (norm-N.5 in a QSA layer), hc_norm-N.1,
+    // hc_combine-N, then the FFN blend on it: norm-N.2 (norm-N.5 in a QSA layer), hc_norm-N.1,
     // hc_inject-N.1, hc_gate-N.1, hc_mixed-N.1.
-    encode_hc_mix(enc, p, ffn_mix_w, b.combined, b.ffn_mix, eps);
+    encode_hc_post(enc, p, weights, links.in, b.block_out, b.attn_mix, b.combined,
+                   NextBlend{w.ffn_gamma, &b.ffn_mix}, eps);
+    encode_hc_mix(enc, p, ffn_mix_w, nullptr, b.ffn_mix, eps);
 
     enc.group("shared expert");
     // Shared expert on hc_mixed-N.1: ffn_gate-N and ffn_up-N (2048 -> 512), ffn_swiglu-N,
@@ -1496,33 +1533,26 @@ void encode_layer_end(Encoder &enc, const Pipelines &p, const Weights &weights,
     enc.setBytes(&combine_args, sizeof(combine_args), 6);
     dispatch_elementwise(enc, kEmbd);
 
-    enc.group("blends");
-    // l_last-N: the FFN output added into each stream, weighted by hc_inject-N.1.
-    enc.setComputePipelineState(p.hc_post);
-    enc.setBuffer(b.combined, 0, 0);
-    enc.setBuffer(b.ffn_out, 0, 1);
-    enc.setBuffer(b.ffn_mix.lo_inject, std::size_t{kLowRank} * sizeof(float), 2);
-    enc.setBuffer(b.out, 0, 3);
-    enc.setBytes(&post_args, sizeof(post_args), 4);
-    dispatch_elementwise(enc, kHc);
+    // l_last-N.
+    encode_hc_post(enc, p, weights, b.combined, b.ffn_out, b.ffn_mix, b.out, links.next, eps);
 }
 
-// One DeltaNet layer, from its input streams (in, only read) to layer.b.out.
+// One DeltaNet layer, from links.in to layer.b.out.
 void encode_layer(Encoder &enc, const Pipelines &p, const Weights &weights,
-                  const DeltaNetLayer &layer, MTL::Buffer *in, float eps) {
+                  const DeltaNetLayer &layer, const LayerLinks &links, float eps) {
     const LayerBuffers &b = layer.b;
-    encode_attn_blend(enc, p, weights, layer.w, b, in, eps);
+    encode_attn_blend(enc, p, weights, layer.w, b, links, eps);
     encode_deltanet(enc, p, weights, layer.dw, layer.db, b, eps);
-    encode_layer_end(enc, p, weights, layer.w, b, in, eps);
+    encode_layer_end(enc, p, weights, layer.w, b, links, eps);
 }
 
 // One QSA layer, the same way.
 void encode_layer(Encoder &enc, const Pipelines &p, const Weights &weights, const QsaLayer &layer,
-                  MTL::Buffer *in, const QsaStep &t) {
+                  const LayerLinks &links, const QsaStep &t) {
     const LayerBuffers &b = layer.b;
-    encode_attn_blend(enc, p, weights, layer.w, b, in, t.eps);
+    encode_attn_blend(enc, p, weights, layer.w, b, links, t.eps);
     encode_qsa(enc, p, weights, layer.qw, layer.qb, b, t);
-    encode_layer_end(enc, p, weights, layer.w, b, in, t.eps);
+    encode_layer_end(enc, p, weights, layer.w, b, links, t.eps);
 }
 
 const float *data(MTL::Buffer *b) { return static_cast<const float *>(b->contents()); }
@@ -2724,6 +2754,7 @@ int run_bringup(int argc, char **argv) {
         .gdn_recurrent = load("deltanet.metal", "gdn_recurrent"),
         .gdn_out_gate = load("deltanet.metal", "gdn_out_gate"),
         .hc_post = load("hc.metal", "hc_post"),
+        .hc_post_norm = load("hc.metal", "hc_post_norm"),
         .swiglu = load("elementwise.metal", "swiglu_f32"),
         .f32_matvec = load("f32_matvec.metal", "f32_matvec"),
         .shexp_gate = load("ffn.metal", "shexp_gate"),
@@ -2845,16 +2876,16 @@ int run_bringup(int argc, char **argv) {
     // A QSA layer at position pos. Its arguments, cache offsets and sizes are the only things that
     // change from token to token.
     std::vector<std::size_t> layer_first(n_layers); // each layer's first dispatch
-    std::vector<MTL::Buffer *> layer_in(n_layers);  // and its input streams
-    const auto encode_qsa_layer = [&](Encoder &enc, const QsaLayer &layer, MTL::Buffer *in,
+    std::vector<LayerLinks> layer_links(n_layers);
+    const auto encode_qsa_layer = [&](Encoder &enc, const QsaLayer &layer, const LayerLinks &links,
                                       std::uint32_t pos) {
-        encode_layer(enc, p, weights, layer, in,
+        encode_layer(enc, p, weights, layer, links,
                      {.eps = eps, .freq_base = config.freq_base, .pos = pos});
     };
-    // The output norm is a blend without inject rows. Then the LM head, a vocab-long matvec. Both
-    // read last_streams.
-    const auto encode_head = [&](Encoder &enc) {
-        encode_hc_mix(enc, p, head_mix_w, last_streams, head_mix, eps);
+    // The output norm is a blend without inject rows. Then the LM head, a vocab-long matvec. in is
+    // nullptr if the last layer did the blend's norm.
+    const auto encode_head = [&](Encoder &enc, MTL::Buffer *in) {
+        encode_hc_mix(enc, p, head_mix_w, in, head_mix, eps);
         enc.group("LM head");
         encode_matvec<8>(enc, p.matvec_r8, weights, output_w, head_mix.mixed, logits, kEmbd,
                          static_cast<std::uint32_t>(vocab));
@@ -2877,19 +2908,27 @@ int run_bringup(int argc, char **argv) {
                 in = ple.streams;
             }
             layer_first[i] = enc.size();
-            layer_in[i] = in;
+            // PLE changes the streams between two layers, so a norm before it would be of no use.
+            layer_links[i] = {.in = in, .normed = i > 0 && i != kPleLayer, .next = std::nullopt};
+            if (i + 1 == n_layers) {
+                layer_links[i].next = NextBlend{&head_gamma, &head_mix};
+            } else if (i + 1 != kPleLayer) {
+                layer_links[i].next = std::visit(
+                    [](const auto &l) { return NextBlend{l.w.attn_gamma, &l.b.attn_mix}; },
+                    layers[i + 1]);
+            }
             if (const auto *deltanet = std::get_if<DeltaNetLayer>(&layers[i])) {
-                encode_layer(enc, p, weights, *deltanet, in, eps);
+                encode_layer(enc, p, weights, *deltanet, layer_links[i], eps);
                 in = deltanet->b.out;
             } else {
                 const auto &qsa = std::get<QsaLayer>(layers[i]);
-                encode_qsa_layer(enc, qsa, in, 0);
+                encode_qsa_layer(enc, qsa, layer_links[i], 0);
                 in = qsa.b.out;
             }
         }
         last_streams = in;
 
-        encode_head(enc);
+        encode_head(enc, nullptr);
     };
 
     // Every step's dispatches, recorded once for position 0.
@@ -2902,7 +2941,7 @@ int run_bringup(int argc, char **argv) {
         for (std::size_t i = 0; i < n_layers; ++i) {
             if (const auto *qsa = std::get_if<QsaLayer>(&layers[i])) {
                 plan.rewrite(layer_first[i]);
-                encode_qsa_layer(plan, *qsa, layer_in[i], pos);
+                encode_qsa_layer(plan, *qsa, layer_links[i], pos);
             }
         }
         plan.end_rewrite();
@@ -2996,7 +3035,7 @@ int run_bringup(int argc, char **argv) {
             enc.setBuffer(last_streams, 0, 1);
             enc.setBytes(&copy_args, sizeof(copy_args), 2);
             dispatch_elementwise(enc, kHc);
-            encode_head(enc);
+            encode_head(enc, last_streams);
         }
         if (qwen4::run_pass(qwen4::encode_pass(queue, enc, prof), [] {}, prof) < 0) {
             return 1;

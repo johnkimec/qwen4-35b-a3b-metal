@@ -1,6 +1,6 @@
 // Hyper-connection steps around each block. hc_norm, hc_down and hc_up_mix turn the residual streams
 // into the block's input (build_hc_mix in llama.cpp's qwen4exp.cpp), hc_post adds the block's output
-// back into each stream.
+// back into each stream. hc_post_norm is hc_post and the next blend's hc_norm in one.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -197,6 +197,69 @@ kernel void hc_post(device const float* residual [[buffer(0)]],
     const uint s = j / a.n_embd;
     const float w = (1.0f / (1.0f + exp(-inject[s]))) * 2.0f;
     out[j] = block[j % a.n_embd] * w + residual[j];
+}
+
+// note(johnkimec): keeps the compiler from merging this product with the ones after it, which would
+// round differently from hc_norm.
+#pragma METAL fp math_mode(safe)
+static inline float times(float x, float s) {
+    return x * s;
+}
+#pragma METAL fp math_mode(fast)
+
+// hc_post, then hc_norm on its result for the blend that comes next, with the arithmetic of both.
+// One threadgroup per stream, as hc_norm.
+// note(johnkimec): one step instead of two, since each step waits for the one before. the 80 blends
+// of a token took 2.66 ms instead of 2.83 on the real weights (Dec 22).
+kernel void hc_post_norm(device const float* residual [[buffer(0)]],
+                         device const float* block    [[buffer(1)]],
+                         device const float* inject   [[buffer(2)]],
+                         device const float* gamma    [[buffer(3)]],
+                         device float* out            [[buffer(4)]],
+                         device float* norm           [[buffer(5)]],
+                         device float* y              [[buffer(6)]],
+                         constant HcMixArgs& a        [[buffer(7)]],
+                         uint stream    [[threadgroup_position_in_grid]],
+                         uint tid       [[thread_index_in_threadgroup]],
+                         uint n_threads [[threads_per_threadgroup]],
+                         uint sg        [[simdgroup_index_in_threadgroup]],
+                         uint n_sg      [[simdgroups_per_threadgroup]],
+                         uint lane      [[thread_index_in_simdgroup]]) {
+    threadgroup float partial[32]; // one per SIMD group
+    constexpr uint kPer = 8;       // numbers per thread, n_embd / n_threads
+    const uint first = stream * a.n_embd + tid;
+
+    float v[kPer];
+    float b[kPer];
+    float g[kPer];
+    UNROLL for (uint k = 0; k < kPer; ++k) {
+        v[k] = residual[first + k * n_threads];
+        b[k] = block[tid + k * n_threads];
+        g[k] = gamma[first + k * n_threads];
+    }
+    const float w = (1.0f / (1.0f + exp(-inject[stream]))) * 2.0f;
+    float sum = 0.0f;
+    UNROLL for (uint k = 0; k < kPer; ++k) {
+        v[k] = b[k] * w + v[k];
+        out[first + k * n_threads] = v[k];
+        sum += v[k] * v[k];
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) {
+        partial[sg] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (uint s = 0; s < n_sg; ++s) {
+        total += partial[s];
+    }
+
+    const float scale = 1.0f / sqrt(total / float(a.n_embd) + a.eps);
+    UNROLL for (uint k = 0; k < kPer; ++k) {
+        const float n = times(v[k], scale);
+        norm[first + k * n_threads] = n;
+        y[first + k * n_threads] = n * g[k];
+    }
 }
 
 // The blends for a batch of tokens. The matrix products between these steps are matmul's, and every
