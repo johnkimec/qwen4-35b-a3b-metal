@@ -1,5 +1,4 @@
-// Q4_K matrix x vector, y = W x, with W in GGUF Q4_K blocks, x as T (float or half) and y as
-// float.
+// The routed experts, y = W x, with W in GGUF Q4_K blocks and x and y as float.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -9,12 +8,6 @@ struct block_q4_K {
     half dmin;        // multiplies the 8 sub-block mins
     uchar scales[12]; // 8 x (6-bit scale, 6-bit min), packed
     uchar qs[128];    // 256 x 4-bit values
-};
-
-// Same layout as MatvecArgs in tools/q4k_matvec.cpp.
-struct MatvecArgs {
-    uint n_in;   // weights per row, a multiple of 256
-    uint n_rows; // rows of W, the length of y
 };
 
 // note(johnkimec): for loops that send many reads out before the first is needed.
@@ -75,67 +68,6 @@ static inline float q4k_part(device const block_q4_K& b, uint part, thread const
     const float dmin = float(scale.y);
     return d * (float(sm_lo.x) * qx_lo + float(sm_hi.x) * qx_hi) -
            dmin * (float(sm_lo.y) * x_lo + float(sm_hi.y) * x_hi);
-}
-
-// One SIMD group per R consecutive rows. A row of n_in weights is n_in / 256 blocks, each read as
-// 4 parts of 64 weights (32 bytes of qs), and the 32 lanes take the parts in turn.
-// note(johnkimec): a lane loads its part of x once and uses it for all R rows, so x is fetched
-// once per R rows instead of once per row. with R = 1 the kernel is bound by fetching x (8 KB per
-// row in fp32 against 1.15 KB of weights), measured Dec 17.
-// note(johnkimec): for a 2048-wide row the 8 blocks are 32 parts, one per lane, so a SIMD group
-// reads each row's 1152 bytes as one contiguous stretch.
-// note(johnkimec): x is a char pointer cast to T inside, so every instantiation has the same
-// signature and they can share one typedef below.
-template <typename T, uint R>
-kernel void q4k_matvec(device const block_q4_K* w [[buffer(0)]],
-                       device const char* x_bytes  [[buffer(1)]],
-                       device float* y             [[buffer(2)]],
-                       constant MatvecArgs& a      [[buffer(3)]],
-                       uint group [[threadgroup_position_in_grid]],
-                       uint sg    [[simdgroup_index_in_threadgroup]],
-                       uint n_sg  [[simdgroups_per_threadgroup]],
-                       uint lane  [[thread_index_in_simdgroup]]) {
-    const uint row0 = (group * n_sg + sg) * R;
-    if (row0 >= a.n_rows) {
-        return;
-    }
-    device const vec<T, 4>* x4 = (device const vec<T, 4>*)x_bytes;
-    const uint nb = a.n_in / 256;
-
-    float acc[R];
-    for (uint r = 0; r < R; ++r) {
-        acc[r] = 0.0f;
-    }
-    for (uint p = lane; p < nb * 4; p += 32) {
-        const uint part = p % 4;
-
-        // This part's 64 values of x, loaded once. Weights 0-31 pair with lo, 32-63 with hi.
-        float4 lo[8];
-        float4 hi[8];
-        float x_lo = 0.0f;
-        float x_hi = 0.0f;
-        device const vec<T, 4>* xs = x4 + ((p / 4) * 256 + part * 64) / 4;
-        for (uint k = 0; k < 8; ++k) {
-            lo[k] = float4(xs[k]);
-            hi[k] = float4(xs[k + 8]);
-            x_lo += lo[k].x + lo[k].y + lo[k].z + lo[k].w;
-            x_hi += hi[k].x + hi[k].y + hi[k].z + hi[k].w;
-        }
-
-        for (uint r = 0; r < R; ++r) {
-            const uint row = row0 + r;
-            if (row >= a.n_rows) {
-                break;
-            }
-            acc[r] += q4k_part(w[ulong(row) * nb + p / 4], part, lo, hi, x_lo, x_hi);
-        }
-    }
-    for (uint r = 0; r < R; ++r) {
-        const float total = simd_sum(acc[r]);
-        if (lane == 0 && row0 + r < a.n_rows) {
-            y[row0 + r] = total;
-        }
-    }
 }
 
 // Same layout as ExpertArgs in src/kernel_args.h.
@@ -215,25 +147,10 @@ kernel void q4k_matvec_id(device const char* w     [[buffer(0)]],
     }
 }
 
-typedef decltype(q4k_matvec<float, 1>) q4k_matvec_t;
-template [[host_name("q4k_matvec_r1_f32")]] kernel q4k_matvec_t q4k_matvec<float, 1>;
-template [[host_name("q4k_matvec_r1_f16")]] kernel q4k_matvec_t q4k_matvec<half, 1>;
-template [[host_name("q4k_matvec_r4_f32")]] kernel q4k_matvec_t q4k_matvec<float, 4>;
-template [[host_name("q4k_matvec_r4_f16")]] kernel q4k_matvec_t q4k_matvec<half, 4>;
-template [[host_name("q4k_matvec_r8_f32")]] kernel q4k_matvec_t q4k_matvec<float, 8>;
-template [[host_name("q4k_matvec_r8_f16")]] kernel q4k_matvec_t q4k_matvec<half, 8>;
-
 // note(johnkimec): R = 2, as kExpertRows in src/kernel_args.h. the experts of one token take 2.95
 // ms at R = 2 and 3.30 at 4 (Dec 22). more rows per read of x do not help, since they are bound by
 // the arithmetic. with all weights in the GPU's cache they are only 7 to 9% faster.
 template [[host_name("q4k_matvec_id")]] kernel decltype(q4k_matvec_id<2>) q4k_matvec_id<2>;
-
-// dst[i] = src[i] rounded to half (round to nearest even).
-kernel void f32_to_f16(device const float* src [[buffer(0)]],
-                       device half* dst        [[buffer(1)]],
-                       uint i [[thread_position_in_grid]]) {
-    dst[i] = half(src[i]);
-}
 
 // Same layout as ExpertBatchArgs in src/kernel_args.h.
 struct ExpertBatchArgs {

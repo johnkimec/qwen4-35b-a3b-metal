@@ -14,7 +14,7 @@ NAME="$(basename "$TINY")"
 uv run python "$LLAMA/convert_hf_to_gguf.py" "$TINY/hf" --outtype bf16 --no-mtp --outfile "$TINY/$NAME-bf16.gguf"
 # note(johnkimec): the official file is NOT the stock Q4_K_M mix. stock gives q4_K/q6_K everywhere,
 # q4_K token_embd, q5_0 ple table. tensor_types.txt pins every tensor to the real file's type
-# (copied from background/gguf-part*.txt): experts q4_K, projections q8_0, hc_ffn bf16, ple iq4_nl.
+# (copied from the official GGUF): experts q4_K, projections q8_0, hc_ffn bf16, ple iq4_nl.
 "$LLAMA/build/bin/llama-quantize" \
     --tensor-type-file "$ROOT/reference/tensor_types.txt" \
     --output-tensor-type q8_0 --token-embedding-type q8_0 \

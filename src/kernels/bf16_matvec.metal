@@ -59,5 +59,3 @@ kernel void bf16_matvec(device const ushort4* w [[buffer(0)]],
 
 typedef decltype(bf16_matvec<1>) bf16_matvec_t;
 template [[host_name("bf16_matvec_r1")]] kernel bf16_matvec_t bf16_matvec<1>;
-template [[host_name("bf16_matvec_r4")]] kernel bf16_matvec_t bf16_matvec<4>;
-template [[host_name("bf16_matvec_r8")]] kernel bf16_matvec_t bf16_matvec<8>;

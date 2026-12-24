@@ -6,13 +6,13 @@ repos:
         entry: scripts/hooks/ruff-check.sh
         language: system
         types: [python]
-        files: ^(src|tests|background)/
+        files: ^(src|tests)/
       - id: ruff-format
         name: ruff format --check
         entry: scripts/hooks/ruff-format.sh
         language: system
         types: [python]
-        files: ^(src|tests|background)/
+        files: ^(src|tests)/
       - id: clang-format
         name: clang-format --dry-run --Werror
         entry: scripts/hooks/clang-format-check.sh

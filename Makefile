@@ -1,6 +1,6 @@
 UV := uv run --frozen
 BUILD_DIR := build/debug
-PYTHON_DIRS := src tests background
+PYTHON_DIRS := src tests
 
 .PHONY: check format-check lint typecheck build format lint-fix \
 	format-check-python format-check-cpp lint-python lint-cpp release clean hf-check tiny-check \
