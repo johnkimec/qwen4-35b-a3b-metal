@@ -9,8 +9,8 @@
 
 namespace qwen4 {
 
-// note(johnkimec): widths are the same in the tiny and the real model (CONVENTIONS.md). read_config
-// checks them against the GGUF.
+// note(johnkimec): widths are the same in the tiny and the real model. read_config checks them
+// against the GGUF.
 constexpr std::uint32_t kEmbd = 2048;           // hidden size, qwen4exp.embedding_length
 constexpr std::uint32_t kStreams = 4;           // residual streams, qwen4exp.hyper_connection.count
 constexpr std::uint32_t kLowRank = 256;         // qwen4exp.hyper_connection.low_rank
