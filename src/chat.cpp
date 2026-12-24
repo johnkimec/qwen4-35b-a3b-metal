@@ -40,7 +40,6 @@ Reply Chat::say(std::string text, const OnText &on_text, const std::function<boo
             on_text(piece, thinking);
         }
     };
-    engine_.reset();
     reply.generated = generate(engine_, tokenizer_, ids,
                                {.sampler = sampler_,
                                 .on_token =
@@ -52,7 +51,8 @@ Reply Chat::say(std::string text, const OnText &on_text, const std::function<boo
                                         }
                                         add(stream.push(tokenizer_.piece(id)));
                                     },
-                                .cancelled = cancelled});
+                                .cancelled = cancelled,
+                                .save_states = true});
     add(stream.finish());
     if (reply.generated.stop != Stop::Cancelled || !reply.generated.tokens.empty()) {
         messages_.push_back({Message::Role::User, std::move(text), {}});

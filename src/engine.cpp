@@ -289,38 +289,84 @@ void Engine::drop_steps() {
     }
 }
 
-// All that is kept from token to token, the states of DeltaNet and PLE and the caches of QSA.
-std::vector<MTL::Buffer *> Engine::state() const {
+// The states of DeltaNet and PLE. With the caches of QSA they are all that is kept from token to
+// token.
+std::vector<MTL::Buffer *> Engine::states() const {
     std::vector<MTL::Buffer *> kept{ple_.hist};
     for (const Layer &layer : layers_) {
         if (const auto *deltanet = std::get_if<DeltaNetLayer>(&layer)) {
             kept.insert(kept.end(), {deltanet->db.conv_state, deltanet->db.gdn_state});
-        } else {
-            const QsaBuffers &b = std::get<QsaLayer>(layer).qb;
-            kept.insert(kept.end(), {b.k_cache, b.v_cache, b.idx_cache});
         }
     }
     return kept;
 }
 
-void Engine::reset() {
-    drop_steps();
-    const auto zero = [](MTL::Buffer *b, std::size_t bytes) {
-        std::memset(b->contents(), 0, bytes);
-    };
-    zero(ple_.hist, ple_.hist->length());
+// Zeroes the rows from first_row on, as they were before anything was read.
+void Engine::clear_caches(std::size_t first_row) {
+    if (first_row >= used_rows_) {
+        return;
+    }
     for (const Layer &layer : layers_) {
-        if (const auto *deltanet = std::get_if<DeltaNetLayer>(&layer)) {
-            zero(deltanet->db.conv_state, deltanet->db.conv_state->length());
-            zero(deltanet->db.gdn_state, deltanet->db.gdn_state->length());
-        } else {
-            const QsaBuffers &b = std::get<QsaLayer>(layer).qb;
-            for (MTL::Buffer *cache : {b.k_cache, b.v_cache, b.idx_cache}) {
-                zero(cache, cache->length() / cache_cells(max_tokens_) * used_rows_);
+        if (const auto *qsa = std::get_if<QsaLayer>(&layer)) {
+            for (MTL::Buffer *cache : {qsa->qb.k_cache, qsa->qb.v_cache, qsa->qb.idx_cache}) {
+                const std::size_t row = cache->length() / cache_cells(max_tokens_);
+                std::memset(static_cast<std::byte *>(cache->contents()) + (first_row * row), 0,
+                            (used_rows_ - first_row) * row);
             }
         }
     }
-    used_rows_ = 0;
+    used_rows_ = first_row;
+}
+
+void Engine::reset() {
+    drop_steps();
+    saved_tokens_.clear();
+    if (used_rows_ == 0) {
+        return; // nothing was read yet
+    }
+    for (MTL::Buffer *b : states()) {
+        std::memset(b->contents(), 0, b->length());
+    }
+    clear_caches(0);
+}
+
+void Engine::save_states(std::span<const std::uint32_t> seen) {
+    saved_tokens_.assign(seen.begin(), seen.end());
+    const std::vector<MTL::Buffer *> kept = states();
+    std::size_t bytes = 0;
+    for (const MTL::Buffer *b : kept) {
+        bytes += b->length();
+    }
+    saved_states_.resize(bytes);
+    std::byte *to = saved_states_.data();
+    for (MTL::Buffer *b : kept) {
+        std::memcpy(to, b->contents(), b->length());
+        to += b->length();
+    }
+}
+
+std::size_t Engine::start(std::span<const std::uint32_t> text) {
+    const std::size_t n = saved_tokens_.size();
+    if (n == 0 || n >= text.size() || !std::ranges::equal(saved_tokens_, text.first(n))) {
+        reset();
+        return 0;
+    }
+    drop_steps();
+    const std::byte *from = saved_states_.data();
+    for (MTL::Buffer *b : states()) {
+        std::memcpy(b->contents(), from, b->length());
+        from += b->length();
+    }
+    clear_caches(n);
+    // note(johnkimec): a step that fills no block stores a pooled key with row 0 (encode_indexer).
+    // nothing reads it, but the batches up to here have left it 0.
+    for (const Layer &layer : layers_) {
+        if (const auto *qsa = std::get_if<QsaLayer>(&layer)) {
+            auto *row = static_cast<std::uint16_t *>(qsa->qb.idx_cache->contents()); // f16
+            std::fill_n(row + kIdxDim, kIdxDim, std::uint16_t{0});
+        }
+    }
+    return n;
 }
 
 // QSA layer i at position pos. Its arguments, cache offsets and sizes are the only things that

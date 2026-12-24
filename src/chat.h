@@ -38,9 +38,9 @@ class Chat {
 
     // Says text and generates the answer. Both stay in the conversation, unless it was cancelled
     // before the first token. Throws std::invalid_argument if prompt(text) is too long.
-    // note(johnkimec): the states start from zero and the whole conversation is read again. going
-    // on from the old states is not possible, since the GPU has already run a step past the end
-    // token, which DeltaNet's states cannot undo, and a batch has to start at a multiple of kBatch.
+    // note(johnkimec): reads on from the last multiple of kBatch tokens of the message before, if
+    // the conversation up to there is still the same. so the last answer is read again, in batches.
+    // that is quick, and its text can give other tokens than the model wrote.
     Reply say(std::string text, const OnText &on_text, const std::function<bool()> &cancelled);
 
     void clear(); // keeps the system message

@@ -266,10 +266,14 @@ sampler-check: release
 	cmake --build build/dump_llama --target dump_samples -j
 	$(UV) python tests/sampler.py build/release/bin/sampler build/dump_llama/dump_samples refs
 
-# The chat program in a terminal with the tiny model. Then two conversations of 3 turns with the real
-# one, against llama.cpp on the same messages and against a new engine per turn.
+# The chat program in a terminal with the tiny model. Then three conversations of 3 turns with the
+# real one, against llama.cpp on the same messages and against a new engine per turn. Then going on
+# from the last turn, with both models. Every turn has to give the tokens of a new engine that reads
+# everything, and the same bytes in all states and caches. Takes about 7 minutes.
 chat-check: release
 	CC=clang CXX=clang++ cmake -S reference/dump_llama -B build/dump_llama -DCMAKE_BUILD_TYPE=Release
 	cmake --build build/dump_llama --target dump_chat -j
 	$(UV) python tests/chat_terminal.py $(TINY) build/release/bin/chat $(DUMP_CHAT)
 	$(UV) python tests/chat_turns.py $(REAL) build/release/bin/chat_turns $(DUMP_CHAT) refs/chat
+	build/release/bin/chat_go_on $(TINY) reference/prompts/long8000.txt
+	build/release/bin/chat_go_on $(REAL) reference/prompts/long8000.txt

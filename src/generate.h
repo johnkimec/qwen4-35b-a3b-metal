@@ -28,18 +28,22 @@ struct GenerateOptions {
     std::function<void(std::uint32_t)> on_token = [](std::uint32_t) {}; // each token of the answer
     // Asked after each batch of the prompt and after each token. True stops there.
     std::function<bool()> cancelled = [] { return false; };
+    // Keeps a copy of the states at the last multiple of kBatch tokens of the prompt, so that the
+    // next call can go on from there (Engine::save_states).
+    bool save_states = false;
 };
 
 struct Generated {
     std::vector<std::uint32_t> tokens; // without the end token
     Stop stop = Stop::Limit;
+    std::size_t kept = 0; // first tokens of the prompt that did not have to be read again
     double prompt_ms = 0; // until the first token
     double decode_ms = 0; // from there to the last one
 };
 
-// The engine must be at the start, with all states and caches zero, and without a sampler it needs
-// its picks. The prompt needs at least one token and must be shorter than max_tokens. Throws
-// std::invalid_argument if not.
+// The prompt is the whole text, whatever the engine read before (Engine::start). It needs at least
+// one token and must be shorter than max_tokens. Throws std::invalid_argument if not, and leaves
+// the engine as it is. Without a sampler the engine needs its picks.
 // note(johnkimec): a sampler needs the logits on the CPU, so the GPU waits for it between two
 // steps. without one the next step is queued before the last one is done.
 Generated generate(Engine &engine, const Tokenizer &tokenizer,

@@ -15,16 +15,19 @@ double ms_since(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
-// Leaves the logits after the last token of prompt. False if it was cancelled.
-bool read_prompt(Engine &engine, std::span<const std::uint32_t> prompt,
-                 const std::function<bool()> &cancelled) {
-    std::size_t n = 0; // tokens read
+// Reads prompt after its first n tokens and leaves the logits after its last one. False if it was
+// cancelled.
+bool read_prompt(Engine &engine, std::span<const std::uint32_t> prompt, std::size_t n,
+                 const GenerateOptions &opts) {
     while (prompt.size() - n >= kBatchMin) {
         const std::size_t batch = std::min<std::size_t>(kBatch, prompt.size() - n);
         n += batch;
         engine.read_batch(prompt.first(n), batch, n == prompt.size());
-        if (cancelled()) {
-            return false;
+        if (opts.cancelled()) {
+            return false; // the copy before stays, since a cancelled prompt may never come again
+        }
+        if (opts.save_states && batch == kBatch && prompt.size() - n < kBatch) {
+            engine.save_states(prompt.first(n));
         }
     }
     while (n < prompt.size()) {
@@ -45,7 +48,8 @@ Generated generate(Engine &engine, const Tokenizer &tokenizer,
     }
     Generated out;
     auto start = Clock::now();
-    if (!read_prompt(engine, prompt, opts.cancelled)) {
+    out.kept = engine.start(prompt);
+    if (!read_prompt(engine, prompt, out.kept, opts)) {
         out.stop = Stop::Cancelled;
         out.prompt_ms = ms_since(start);
         return out;

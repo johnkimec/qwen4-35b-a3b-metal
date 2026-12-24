@@ -19,7 +19,7 @@
 #include "engine.h"
 #include "generate.h"
 #include "gguf.h"
-#include "layers.h"
+#include "state_digest.h"
 #include "tokenizer.h"
 
 #include <cstdint>
@@ -34,7 +34,6 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <variant>
 #include <vector>
 
 namespace {
@@ -112,30 +111,6 @@ void write_case(std::ofstream &f, std::span<const Message> messages, Thinking th
     }
 }
 
-// FNV-1a over every byte that is kept from token to token, 8 bytes at a time.
-// note(johnkimec): a list of its own, not the one Engine::reset uses, so that a buffer missing
-// there shows up here.
-std::uint64_t digest(const Engine &engine) {
-    std::vector<MTL::Buffer *> kept{engine.ple().hist};
-    for (const Layer &layer : engine.layers()) {
-        if (const auto *deltanet = std::get_if<DeltaNetLayer>(&layer)) {
-            kept.push_back(deltanet->db.conv_state);
-            kept.push_back(deltanet->db.gdn_state);
-        } else {
-            const QsaBuffers &b = std::get<QsaLayer>(layer).qb;
-            kept.insert(kept.end(), {b.k_cache, b.v_cache, b.idx_cache});
-        }
-    }
-    std::uint64_t h = 0xcbf29ce484222325;
-    for (MTL::Buffer *b : kept) {
-        const auto *words = static_cast<const std::uint64_t *>(b->contents());
-        for (std::size_t i = 0; i < b->length() / sizeof(std::uint64_t); ++i) {
-            h = (h ^ words[i]) * 0x100000001b3;
-        }
-    }
-    return h;
-}
-
 struct Turn {
     std::vector<std::uint32_t> ids; // the formatted conversation
     Generated answer;
@@ -162,7 +137,7 @@ void run(std::span<char *const> args) {
             write_case(cases, messages, script.thinking);
             turn.answer =
                 chat.say(text, [](std::string_view, bool) {}, [] { return false; }).generated;
-            turn.states = digest(*engine);
+            turn.states = state_digest(*engine);
             std::fprintf(stderr, "%s\n", chat.messages().back().content.c_str());
             turns.push_back(std::move(turn));
         }
@@ -172,7 +147,7 @@ void run(std::span<char *const> args) {
         engine.emplace(f, config, EngineOptions{});
         const Generated fresh = generate(*engine, tokenizer, turn.ids, {});
         const bool same = fresh.tokens == turn.answer.tokens && fresh.stop == turn.answer.stop &&
-                          digest(*engine) == turn.states;
+                          state_digest(*engine) == turn.states;
         out << "ids";
         for (const std::uint32_t id : turn.ids) {
             out << ' ' << id;

@@ -61,9 +61,19 @@ class Engine {
     Engine(const Engine &) = delete;
     Engine &operator=(const Engine &) = delete;
 
-    // Back to the start, ready for another text. Zeroes all that is kept from token to token, in
-    // the real model 63 MB of states and 25.6 KB in the caches per token read.
+    // Ready to read text from its first token. All that is kept from token to token is zero again,
+    // and the copy of save_states is gone.
     void reset();
+
+    // A copy of the states of DeltaNet and PLE, 63 MB in the real model. seen are the tokens read
+    // so far, a multiple of kBatch, all of them in batches. Replaces the copy before it.
+    void save_states(std::span<const std::uint32_t> seen);
+
+    // Ready to read text, going on from the copy if text starts with its tokens and has more.
+    // Returns how many tokens need not be read again, otherwise 0 after a reset.
+    // note(johnkimec): the caches go by position, so their rows up to the copy are still right.
+    // DeltaNet's states cannot be undone, which is why there is a copy.
+    std::size_t start(std::span<const std::uint32_t> text);
 
     // Reads the last n tokens of seen in one batch of up to kBatch. The first must be at a multiple
     // of kBatch. With output, logits() is then what follows the last one. Without, the last layer
@@ -121,7 +131,8 @@ class Engine {
     MTL::CommandBuffer *encode_step(std::size_t pos);
     void set_inputs(std::span<const std::uint32_t> seen);
     void drop_steps();
-    [[nodiscard]] std::vector<MTL::Buffer *> state() const;
+    [[nodiscard]] std::vector<MTL::Buffer *> states() const;
+    void clear_caches(std::size_t first_row);
 
     // note(johnkimec): made in this order, and the pool goes last. it takes what Metal autoreleases
     // while the engine is built.
@@ -169,6 +180,11 @@ class Engine {
     MTL::CommandBuffer *running_ = nullptr; // the step next_pick waits for
     std::size_t running_pos_ = 0;
     std::size_t used_rows_ = 0; // the first rows of the caches, the others are still 0
+
+    // The copy of save_states, empty if there is none. While there is one, the rows of the caches
+    // up to saved_tokens_.size() belong to these tokens.
+    std::vector<std::uint32_t> saved_tokens_;
+    std::vector<std::byte> saved_states_; // one of states() after the other
 };
 
 } // namespace qwen4
