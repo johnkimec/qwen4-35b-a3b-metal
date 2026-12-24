@@ -172,7 +172,8 @@ $(LONG_REFS:%=refs/real-%-again/manifest.json): refs/real-%-again/manifest.json:
 
 # The real model after 2048 tokens against llama.cpp, one token at a time and in batches. Judged are
 # the blocks each side picks from its own scores, layer 3's scores, and the top token of the steps
-# that do not depend on llama.cpp's rounding. Takes about 5 minutes.
+# where llama.cpp's two best tokens are further apart than its own rounding moves them (the rule is
+# in compare_blocks.py). Takes about 4 minutes.
 # note(johnkimec): every run happens even after a failure. the last line lists what failed.
 past-2048-check: release $(LONG_REFS:%=refs/real-%/manifest.json) \
 	$(LONG_REFS:%=refs/real-%-again/manifest.json)

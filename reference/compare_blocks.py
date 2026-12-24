@@ -13,8 +13,12 @@ With --judge 3 the scores of layer 3 have to be within rel 1e-4, and so does the
 prompt's tokens that have the same blocks on both sides.
 
 With --again the top token of every step is judged too. again is the reference made once more with
-GGML_METAL_FUSION_DISABLE=1, which only changes how llama.cpp rounds. Where the two pick different
-tokens llama.cpp's rounding decides the step, so it cannot judge the engine and is only listed.
+GGML_METAL_FUSION_DISABLE=1, which only changes how llama.cpp rounds. The rule, for each step:
+  gap    how far llama.cpp's best token is above its second best
+  moves  how much the gap of the same two tokens differs in again
+A step is judged if gap > moves and again has the same best token. Otherwise llama.cpp's rounding
+decides it, and it is listed with what the engine picks. The check fails if more than a quarter of
+the steps are not judged.
 
 uv run python reference/compare_blocks.py out/tiny8-batch-4101 out/tiny8-batch-4101-one --judge 3
 uv run python reference/compare_blocks.py out/real-long3000 refs/real-long3000 \
@@ -33,6 +37,7 @@ TOP = 512  # blocks
 BLOCK = 4  # tokens
 KEEP_ALL = 2048  # tokens. up to there every block is read
 MAX_REL = 1e-4
+MAX_NOT_JUDGED = 0.25  # of the steps
 
 
 @dataclass
@@ -136,27 +141,40 @@ def compare(what: str, rows: Rows, judged: bool, show: int) -> list[str]:
 
 
 def compare_tokens(a: Path, b: Path, again: Path) -> list[str]:
-    """Prints the steps where the top tokens differ. Returns what failed."""
+    """Prints the steps that are not judged. Returns what failed."""
     steps = sorted(int(f.parent.name[4:]) for f in b.glob("step[0-9]*/logits.npy"))
-    fails, unsure = [], 0
+    if not steps:
+        return ["no steps with logits to judge"]
+    fails, not_judged, all_gaps, all_moves = [], 0, [], []
     for step in steps:
         ours, theirs, repeat = (load(d, step, "logits").ravel() for d in (a, b, again))
-        x, y, z = (int(v.argmax()) for v in (ours, theirs, repeat))
-        unsure += y != z
-        if x == y:
-            continue
+        second, best = (int(i) for i in np.argsort(theirs)[-2:])
+        gap = float(theirs[best] - theirs[second])
+        moves = abs(float(repeat[best] - repeat[second]) - gap)
+        all_gaps.append(gap)
+        all_moves.append(moves)
+        x, z = int(ours.argmax()), int(repeat.argmax())
         text = (
-            f"position {step}: the engine picks {x}, {ours[x] - ours[y]:.3f} above {y}. "
-            f"llama.cpp picks {y}, {theirs[y] - theirs[x]:.3f} above {x}"
+            f"position {step}: llama.cpp picks {best}, {gap:.3f} above {second}, moves {moves:.3f}"
         )
-        if y != z:
-            print(f"    not judged, {text}, and picks {z} itself without fusion")
-        else:
-            fails.append(text)
-    n = len(steps) - unsure
-    print(f"tokens: {n - len(fails)} of {n} judged steps the same, {unsure} not judged")
-    if n == 0:
-        fails.append("no steps with logits to judge")
+        picks = f"the engine picks {x}"
+        if x != best:
+            picks += f", {ours[x] - ours[best]:.3f} above {best}"
+        if gap <= moves or z != best:
+            not_judged += 1
+            print(f"    not judged, {text}, picks {z} without fusion. {picks}")
+        elif x != best:
+            fails.append(f"{text}, picks {z} without fusion too. {picks}")
+    n = len(steps) - not_judged
+    print(f"tokens: {n - len(fails)} of {n} judged steps the same, {not_judged} not judged")
+    # For information, the same rule with one number for the whole text.
+    largest = max(all_moves)
+    print(
+        f"    the largest move of all steps is {largest:.3f}, "
+        f"{sum(g <= largest for g in all_gaps)} gaps are not above it"
+    )
+    if not_judged > MAX_NOT_JUDGED * len(steps):
+        fails.append(f"{not_judged} of {len(steps)} steps are not judged, more than a quarter")
     return fails
 
 
