@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Decode! · qwen4-35b-a3b-metal</title>
+<meta name="description" content="How my Metal engine for Qwen4-35B-A3B went from 35.9 to 69.8 tokens per second when writing an answer.">
+<link rel="icon" type="image/svg+xml" href="../../assets/favicon.svg">
+<link rel="stylesheet" href="../../assets/site.css">
+</head>
+<body>
+<div class="wrap">
+  <a class="back" href="../../">← journal</a>
+  <h1>Decode!</h1>
+  <div class="meta">Dec 23, 2026</div>
+
+  <p>At the end of <a href="../q4k-unpack/">my first post</a> I wrote that unpacking 4-bit weights is "basically free".
+  It wasn't. It turned out to be the most expensive thing my engine did, and fixing it was the biggest win in this post.</p>
+
+  <p>Decode is the part where the model writes its answer, one token at a time. My first version that got the right answers
+  did 35.9 tokens per second, and llama.cpp did about 46. Now I'm at 69.8. Here's where the time went.</p>
+
+  <img class="fig" src="../../images/answer-steps.png" alt="Time to write one token: 27.8 ms in my first version, minus 4.9 for experts, 3.3 for waiting between steps, 2.7 for attention, 2.1 for CPU and GPU taking turns, 0.4 for mixing the 4 streams, 14.3 ms now">
+
+  <h2>Finding the slow parts</h2>
+  <p>Every token has to pull 3.27 GB of weights out of memory, and the best I could get out of my M1 Max was 357 GB per second.
+  So a token can't take less than about 9.2 ms, no matter how good the code is.</p>
+
+  <p>That gave me a simple way to look for problems. For each part of the model, I compared how long it took with how long it
+  would take just to read its weights. If the two are close, there's nothing left to win. If they're far apart, the GPU
+  is doing something other than reading, and that's where to look.</p>
+
+  <img class="fig" src="../../images/decode-gaps.png" alt="Milliseconds per token for each part of the model, before and after the last round of changes, with a marker for the time needed only to read the weights. The experts went from 4.61 to 3.45 ms and need 1.59 ms just for reading">
+  <p class="cap">"Before" is when I was already at about 55 tokens per second, and "after" is at 68. I timed each part on its own,
+  so they add up to more than a real token.</p>
+
+  <p>The LM head (the last step, which scores every possible next token) is right at its limit. The experts are nowhere near theirs.</p>
+
+  <h2>Unpacking wasn't free</h2>
+  <p>The experts are the only big part that's stored in 4 bits. They're about 17% of the bytes a token reads, which is why I didn't worry about them.
+  But each byte holds two weights that have to be unpacked and scaled, so there's a lot more work per byte than in the 8-bit parts.</p>
+
+  <p>The first problem was embarrassing. An Apple GPU runs threads in groups of 32 that move in lockstep, called lanes. One of the
+  expert matrices has short rows, and a short row only had enough work for 8 lanes. The other 24 did nothing.</p>
+
+  <img class="fig" src="../../images/lanes.png" alt="Before, one short row filled 8 of 32 lanes and 24 had nothing to do. After, four rows sit side by side and fill all 32">
+
+  <p>Putting four rows side by side, and having each group work on several rows at once, took me from
+  <a href="https://github.com/johnkimec/qwen4-35b-a3b-metal/commit/67b850c">38.0 to 44.3 tokens per second</a>.</p>
+
+  <p>The second problem was the unpacking itself. A block of 256 weights starts with 16 bytes of scales, and I was picking those out byte by byte,
+  up to 8 reads for 64 weights. Now it's one read:</p>
+
+<pre><code>// before: go back to memory for each scale
+uint2(s[j] &amp; 63u, s[j + 4] &amp; 63u)
+
+// after: fetch all 16 bytes at once, then shift
+const uint3 s = words[0].yzw;
+uint2((s.x &gt;&gt; shift) &amp; 63u, (s.y &gt;&gt; shift) &amp; 63u)</code></pre>
+
+  <p>Then there's turning a 4-bit number into a float. The normal conversion is surprisingly slow when you do it for every weight, so I used
+  a trick. In a 16-bit float, <code>0x6400</code> is exactly 1024, and at that size the last bit is worth exactly 1. So if you
+  drop a 4-bit number <code>n</code> into the lowest bits, you get 1024 + n. Subtract 1024 and you have your float, with no conversion at all.</p>
+
+<pre><code>// two 4-bit numbers at a time
+as_type&lt;half2&gt;((v &amp; 0x000F000Fu) | 0x64006400u) - 1024.0h</code></pre>
+
+  <p>Together, those two took the experts from 4.2 to 3.0 ms per token in my benchmark, and the whole engine from
+  <a href="https://github.com/johnkimec/qwen4-35b-a3b-metal/commit/bd2ddd7">55.2 to 58.9 tokens per second</a>. The output didn't change by a single bit.</p>
+
+  <h2>A thousand little waits</h2>
+  <p>One token isn't one big calculation. It's more than 1,200 small ones, and my first version ran them strictly one after the other. Every
+  time a step waits for the one before it, the GPU loses about 5 µs. That sounds like nothing until you do it a thousand times per token.</p>
+
+  <img class="fig" src="../../images/steps.png" alt="Before, six steps run one after the other with 5 waits. After, steps that don't need each other run together, with 3 waits">
+
+  <p>A lot of those steps don't need each other at all. So now I write down all the steps of a token first, look at what each one reads and writes, and
+  put it in the earliest group where everything it needs is ready. Steps in the same group run at the same time, and there's only
+  a wait between groups. That was good for <a href="https://github.com/johnkimec/qwen4-35b-a3b-metal/commit/7d23c91">35.9 to 38.0</a>.</p>
+
+  <p>After that I merged small steps into bigger ones. Mixing the model's 4 streams took 7 steps and now takes 3. Two more rounds of that
+  got rid of <a href="https://github.com/johnkimec/qwen4-35b-a3b-metal/commit/e383393">78 waits</a> and then
+  <a href="https://github.com/johnkimec/qwen4-35b-a3b-metal/commit/178583e">another 90</a> per token.</p>
+
+  <h2>Attention had the wrong shape</h2>
+  <p>Attention looks back at earlier tokens. I had one group of lanes per attention head walking through all of them, which left most of the GPU with nothing to do.
+  Splitting each head over 8 groups and adding up their results at the end took me from
+  <a href="https://github.com/johnkimec/qwen4-35b-a3b-metal/commit/19b1634">44.3 to 49.3</a>, and that's the point where I passed llama.cpp.</p>
+
+  <p>It was still slow on long texts, though. My loop read one earlier token, used it, and then went back to memory for the next one, so it spent
+  most of its time waiting. Reading 8 of them before using any took attention from
+  <a href="https://github.com/johnkimec/qwen4-35b-a3b-metal/commit/4bcaea3">3.7 to 1.4 ms per token</a> at around 1,900 tokens.</p>
+
+  <p>So of course I tried the same thing everywhere else. It was useless at best, and the LM head went from 1.6 to 6.0 ms. My best guess is that
+  the other parts already have thousands of rows keeping the memory busy, but I never proved it.</p>
+
+  <h2>The GPU was waiting for the CPU</h2>
+  <p>After each token, the GPU handed its scores to the CPU, the CPU picked the most likely token, and only then could the GPU start on the next one.</p>
+
+  <img class="fig" src="../../images/gpu-hand-over.png" alt="Before, the GPU was idle after every token until the CPU had picked it. Now the GPU picks the token itself and the next step is already queued">
+
+  <p>I got rid of this in pieces. The steps are almost the same for every token, so I only write them down once now. The CPU prepares the next token
+  while the GPU is still busy with this one. And finally, the GPU
+  <a href="https://github.com/johnkimec/qwen4-35b-a3b-metal/commit/959ed93">picks the token itself</a>, so the next step is already in the queue
+  before the current one is done. That last piece alone removed 0.7 ms of doing nothing per token, and went from 61.7 to 64.1 tokens per second.</p>
+
+  <p>There's a catch. This only works when you always take the most likely token. <code>chat</code> picks randomly by default, and it still does that on the CPU, so it runs about a tenth slower.</p>
+
+  <h2>One core with too much work</h2>
+  <p>This one is easy to miss. One of the mixing steps has 260 rows, and I was handing them out in groups of 4. That's 65 groups, and my GPU has 32 cores. So 31 cores got
+  two groups, one core got three, and everybody waited for that one.</p>
+
+  <img class="fig narrow" src="../../images/cores.png" alt="Before, core 1 gets three groups of 4 rows and the other 31 get two. After, 4 cores get 9 rows and the other 28 get 8">
+
+  <p>Handing out rows one at a time, plus a small change to how each row is read, got me from
+  <a href="https://github.com/johnkimec/qwen4-35b-a3b-metal/commit/afd745b">65.7 to 68.1</a>.</p>
+
+  <h2>What's left</h2>
+  <img class="fig" src="../../images/answer-left.png" alt="Of 14.3 ms per token, fetching the weights takes 9.2 ms, waiting 3.6 ms and the rest 1.5 ms">
+
+  <p>Almost two thirds of the time is now just reading weights, and I can't make the memory faster. There are 733 waits left, and most of them are real, because
+  the next step needs the result. I measured the most I could save by merging the ones that still look mergeable, and it was about 4%. That's where I stopped.</p>
+
+  <h2>What I took away</h2>
+  <ul>
+    <li>Counting bytes tells you how fast something could be. It doesn't tell you what's slow. My "basically free" came from counting bytes.</li>
+    <li>Most of the wins weren't clever math. They came from finding parts of the GPU that had nothing to do.</li>
+    <li>A trick that makes one part 2.6 times faster can make another part almost 4 times slower, so I stopped guessing and measured everything.</li>
+  </ul>
+</div>
+</body>
+</html>
