@@ -158,6 +158,11 @@ long-check:
 # logits of 64 steps. The second one of each is fed the same tokens, with llama.cpp's fusion off.
 # note(johnkimec): that only changes how llama.cpp rounds, by 2e-5 in the logits of the tiny model. in
 # the real one it is enough for another top token at 2 of 64 steps at 2916 tokens and 4 at 8094.
+# Two more prompts have 16137 and 31765 tokens. They are chapters of Sailing Alone Around the World
+# (Joshua Slocum, 1900) and Unbeaten Tracks in Japan (Isabella Bird, 1880), Project Gutenberg eBooks
+# 6317 and 2184. The first run makes their references and takes about an hour, a later one 15
+# minutes, so they only run when asked for
+#   make past-2048-check LONG_REFS="long16000 long32000"
 LONG_REFS := long3000 long8000
 $(LONG_REFS:%=refs/real-%/manifest.json): refs/real-%/manifest.json:
 	$(DUMP_LLAMA) -m $(REAL) -o refs/real-$* -p "$$(cat reference/prompts/$*.txt)" -n 64 -ngl 99 \
@@ -179,7 +184,7 @@ past-2048-check: release $(LONG_REFS:%=refs/real-%/manifest.json) \
 	$(LONG_REFS:%=refs/real-%-again/manifest.json)
 	@set -e; bad=; for p in $(LONG_REFS); do for way in --no-batch ""; do \
 	  out=out/real-$$p$$way; \
-	  $(BRINGUP) $(REAL) refs/real-$$p $$out --generate --follow $$way \
+	  $(BRINGUP) $(REAL) refs/real-$$p $$out --generate --follow $$way --length=32768 \
 	    --dump-layers=3,7,23,39 --dump-generated; \
 	  $(UV) python reference/compare_blocks.py $$out refs/real-$$p --again refs/real-$$p-again \
 	    --judge 3 || bad="$$bad $$p$$way"; \
