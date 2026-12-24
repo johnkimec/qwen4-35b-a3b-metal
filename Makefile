@@ -261,10 +261,12 @@ batch-check: release $(TINY8) refs/real-long8000/manifest.json
 	if [ -n "$$bad" ]; then echo "batch-check FAILED:$$bad"; exit 1; fi; echo "batch-check PASS"
 
 # Tokens drawn from the same logits as llama.cpp's samplers. Needs the logits of make real-check.
+# Then --temp and --seed of generate with the tiny model.
 sampler-check: release
 	CC=clang CXX=clang++ cmake -S reference/dump_llama -B build/dump_llama -DCMAKE_BUILD_TYPE=Release
 	cmake --build build/dump_llama --target dump_samples -j
 	$(UV) python tests/sampler.py build/release/bin/sampler build/dump_llama/dump_samples refs
+	$(UV) python tests/generate.py $(TINY) build/release/bin/generate
 
 # The chat program in a terminal with the tiny model. Then three conversations of 3 turns with the
 # real one, against llama.cpp on the same messages and against a new engine per turn. Then going on

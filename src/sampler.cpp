@@ -10,6 +10,18 @@
 
 namespace qwen4 {
 
+Sampling recommended_sampling(const gguf::File &f) {
+    const auto number = [&f](const char *key) {
+        return static_cast<float>(f.get_float(key).value_or(1));
+    };
+    return {
+        .temperature = number("general.sampling.temp"),
+        .top_k = static_cast<std::uint32_t>(f.get_uint("general.sampling.top_k").value_or(0)),
+        .top_p = number("general.sampling.top_p"),
+        .seed = std::random_device{}(),
+    };
+}
+
 Sampler::Sampler(const Sampling &sampling) : sampling_(sampling), rng_(sampling.seed) {
     if (!(sampling.temperature > 0) || !(sampling.top_p > 0)) {
         throw std::invalid_argument("the temperature and top-p have to be more than 0");

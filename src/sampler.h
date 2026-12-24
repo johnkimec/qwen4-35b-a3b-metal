@@ -1,6 +1,8 @@
 // Draws the next token from the logits, with a temperature, top-k and top-p.
 #pragma once
 
+#include "gguf.h"
+
 #include <cstdint>
 #include <random>
 #include <span>
@@ -14,6 +16,10 @@ struct Sampling {
     float top_p = 1;         // of those only the likeliest that have this much probability together
     std::uint32_t seed = 0;
 };
+
+// What the GGUF recommends, with a new seed each time. The keys are the ones that
+// common_init_sampler_from_model in llama.cpp's common/common.cpp reads.
+Sampling recommended_sampling(const gguf::File &f);
 
 // The same choice as llama.cpp's samplers top_k, top_p, temp and dist in this order, which is its
 // default (llama_sampler_top_k_impl, llama_sampler_top_p_apply, llama_sampler_temp_impl and

@@ -37,7 +37,6 @@
 #include <iostream>
 #include <optional>
 #include <poll.h>
-#include <random>
 #include <span>
 #include <string>
 #include <string_view>
@@ -419,18 +418,14 @@ void loop(Chat &chat, bool terminal) {
     }
 }
 
-// What the command line asks for, else what the GGUF recommends. The keys are the ones that
-// common_init_sampler_from_model in llama.cpp's common/common.cpp reads.
+// What the command line asks for, else what the GGUF recommends.
 Sampling sampling_of(const Options &opts, const gguf::File &f) {
-    const auto recommended = [&f](const char *key) {
-        return static_cast<float>(f.get_float(key).value_or(1));
-    };
-    const std::optional<std::uint64_t> top_k = f.get_uint("general.sampling.top_k");
+    const Sampling recommended = recommended_sampling(f);
     return {
-        .temperature = opts.temperature.value_or(recommended("general.sampling.temp")),
-        .top_k = opts.top_k.value_or(top_k ? static_cast<std::uint32_t>(*top_k) : 0),
-        .top_p = opts.top_p.value_or(recommended("general.sampling.top_p")),
-        .seed = opts.seed ? *opts.seed : std::random_device{}(),
+        .temperature = opts.temperature.value_or(recommended.temperature),
+        .top_k = opts.top_k.value_or(recommended.top_k),
+        .top_p = opts.top_p.value_or(recommended.top_p),
+        .seed = opts.seed.value_or(recommended.seed),
     };
 }
 
