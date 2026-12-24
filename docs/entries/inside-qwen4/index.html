@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>What's inside Qwen4 · qwen4-35b-a3b-metal</title>
+<meta name="description" content="A plain tour of the Qwen4-35B-A3B architecture, what is new since Qwen3.5, and how much evidence there is that it helps.">
+<link rel="icon" type="image/svg+xml" href="../../assets/favicon.svg">
+<link rel="stylesheet" href="../../assets/site.css">
+<style>
+  .walk { border: 2px solid var(--ink); border-radius: 14px; background: #fff; padding: 22px 24px 18px; margin: 20px 0 8px; }
+  .walk .sentence { font: 26px var(--hand); text-align: center; margin: 0 0 18px; }
+  .walk .sentence span { display: inline-block; padding: 0 5px; border-radius: 6px; transition: background .3s; }
+  .walk .sentence span.lit { background: var(--yellow-l); }
+  .walk .sentence .blank { min-width: 3.6em; border-bottom: 2.5px solid var(--ink); border-radius: 0; text-align: center; }
+  .walk .sentence .blank.done { color: var(--blue); }
+  .walk h3 { font-size: 26px; line-height: 1.25; margin: 0 0 6px; text-align: center; }
+  .walk .say { text-align: center; max-width: 34em; margin: 0 auto; min-height: 5em; }
+  .walk .pic { height: 210px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; }
+  .walk .tag { display: table; margin: 0 auto 8px; padding: 2px 10px; border: 1.5px solid var(--line); border-radius: 999px; font: 13px var(--mono); color: var(--muted); }
+  .walk .streams { display: grid; gap: 8px; width: min(100%, 360px); }
+  .walk .streams i { height: 22px; border-radius: 5px; background: var(--blue-l); border: 1.5px solid var(--blue); }
+  .walk .note { font: 16px var(--hand); color: var(--muted); }
+  .walk .cells, .walk .experts, .walk .stack { display: grid; }
+  .walk .cells { grid-template-columns: repeat(16, 18px); gap: 4px; }
+  .walk .cells i { height: 18px; border-radius: 4px; background: var(--blue); }
+  .walk .experts { grid-template-columns: repeat(32, 11px); gap: 4px; }
+  .walk .experts i { height: 11px; border-radius: 50%; background: #e9ecef; }
+  .walk .experts i.pick { background: var(--orange); transform: scale(1.35); }
+  .walk .stack { grid-template-columns: repeat(10, 30px); gap: 6px; }
+  .walk .stack i { height: 30px; border-radius: 5px; background: var(--blue-l); animation: walk-pop .3s both; }
+  .walk .stack i.q { background: var(--violet-l); }
+  .walk .card { border: 2px solid var(--ink); border-radius: 10px; padding: 10px 18px; font: 19px var(--hand); background: var(--yellow-l); text-align: center; }
+  .walk .row { display: flex; flex-wrap: wrap; justify-content: center; gap: 14px; }
+  .walk .bars { width: min(100%, 440px); display: grid; grid-template-columns: max-content 1fr 3em; gap: 8px 10px; align-items: center; font: 18px var(--hand); }
+  .walk .bars b { font-weight: normal; text-align: right; }
+  .walk .bars i { height: 18px; border-radius: 4px; background: var(--line); }
+  .walk .bars i.top { background: var(--blue); }
+  .walk-nav { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 14px; }
+  .walk-nav button { font: 19px var(--hand); background: #fff; border: 2px solid var(--ink); border-radius: 8px; padding: 5px 18px; cursor: pointer; }
+  .walk-nav button:disabled { opacity: .25; cursor: default; }
+  .walk-nav button:not(:disabled):hover { background: var(--yellow-l); }
+  .walk .dots { display: flex; gap: 7px; }
+  .walk .dots i { width: 9px; height: 9px; border-radius: 50%; background: var(--line); }
+  .walk .dots i.cur { background: var(--ink); }
+  @keyframes walk-pop { from { opacity: 0; transform: scale(.5); } }
+  @media (max-width: 560px) {
+    .walk { padding: 16px 12px; }
+    .walk .cells { grid-template-columns: repeat(16, 13px); gap: 3px; }
+    .walk .cells i { height: 13px; }
+    .walk .experts { grid-template-columns: repeat(32, 6px); gap: 2px; }
+    .walk .experts i { height: 6px; }
+    .walk .stack { grid-template-columns: repeat(10, 22px); gap: 5px; }
+    .walk .stack i { height: 22px; }
+    .walk .pic { height: 250px; }
+  }
+  @media (prefers-reduced-motion: reduce) { .walk * { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <a class="back" href="../../">← journal</a>
+  <h1>What's inside Qwen4</h1>
+  <div class="meta">Dec 15, 2026</div>
+
+  <p>To rebuild Qwen4-35B-A3B in Metal I had to make every step of it match llama.cpp, so I spent a lot of time inside it.
+  This is the high-level version: what the parts are, what each one is for, and how good the evidence is that they help.</p>
+
+  <p>The name says it's a 35 billion parameter model that only uses about 3 billion of them on any one token. On top of that sits a lookup table of about 20 billion more.</p>
+
+  <h2>The shape of it</h2>
+  <p>A token goes through 40 layers. Each one does two jobs: it looks back at the text so far, then it thinks about what it found with a handful of small networks called experts.
+  Three layers in a row look back one way, the fourth looks back another way, and that repeats ten times.</p>
+
+  <img class="fig" src="../../images/model.png" alt="A token goes through 40 layers and comes out as the next token. The picture shows 4 layers, which repeat 10 times. Each layer is mix, then DeltaNet or attention, then mix, then experts. The first 3 layers use DeltaNet and the 4th uses attention">
+
+  <p>Mixing attention with something cheaper isn't new, since <a href="https://huggingface.co/docs/transformers/en/model_doc/qwen4_exp">Qwen3.5 was already a hybrid</a>.
+  Qwen4 adds three things to it: a pickier kind of attention, a new way of carrying data between layers, and the lookup table.</p>
+
+  <h2>DeltaNet: a summary that never grows</h2>
+  <p>Ordinary attention keeps something for every token it has seen and checks all of it again for each new one. The longer the text, the more memory and time it takes.</p>
+
+  <p>The 30 DeltaNet layers keep a running summary of a fixed size and update it with each token. In my engine that's 2 MB per layer, about 60 MB in total, whether the prompt is ten words or a book.
+  The catch is that a summary forgets things. That's why every fourth layer can still go back to the actual tokens.</p>
+
+  <p>Qwen's <a href="https://arxiv.org/abs/2608.30320">design report</a> tried this on small test models with 3 billion active parameters. The average score over nine tests was 49.9 with attention in every layer and 53.8 with the DeltaNet mix.</p>
+
+  <h2>Sparse attention: only look at what matters</h2>
+  <p>The other 10 layers use what Qwen calls QSA. It cuts the past into blocks of 4 tokens and gives each block one short label. A small scorer reads the labels, picks up to 512 blocks, and attention only looks inside those, plus the newest tokens that don't fill a block yet.
+  So a token reads about 2,000 earlier tokens at most, even when the text is a million long. Under that, it reads everything.</p>
+
+  <p>In the report, swapping full attention for QSA moved the average from 75.9 to 76.8, and on long-context tests from 78.8 to 80.9. At a million tokens the attention step itself ran 7.6 times faster on a prompt and 4.9 times faster while answering.
+  That's the attention step on a GPU server, so don't expect the whole model on a Mac to speed up like that.</p>
+
+  <p>This cuts how much gets read, but every token is still stored in case a later one wants it.</p>
+
+  <h2>Four streams instead of one</h2>
+  <p>Most models pass one set of numbers from layer to layer, and every layer adds its work onto it. Qwen4 carries four, which it calls gated residual.
+  Before each job a small learned gate blends the four into one input, and afterwards more gates decide how much of the result goes back into each.</p>
+
+  <p>The idea is that something an early layer noticed can sit in one stream without being written over by everything that comes after. In the report's test this took the average from 50.9 to 54.7.
+  DeepSeek's version of the same idea, mHC, got 54.5, which the authors call about the same.</p>
+
+  <h2>A lookup table for word pairs</h2>
+  <p>For each token the model looks at it together with the one or two tokens before, turns those into 16 row numbers, and reads those rows from a huge table. Nothing gets multiplied to get them.
+  Common phrases get somewhere to live without the model having to work them out again in every layer.</p>
+
+  <p>The table is 11.5 GB of the file I run, but each token reads 16 short rows of it. It's added once, at layer 2. The report tried spreading it over more layers and saw no consistent gain.</p>
+
+  <p>The evidence here is more mixed. Adding the table moved the report's average from 45.4 to 47.9. Making it bigger kept improving the training loss, while test scores leveled off.</p>
+
+  <h2>Experts: 8 out of 256</h2>
+  <p>After looking back, each token picks 8 of 256 small networks in that layer and also uses 1 that everyone shares. This is how 35 billion parameters cost about 3 billion per token.
+  It's an old idea by now, and on my Mac it's still where most of the time goes when reading a prompt.</p>
+
+  <img class="fig" src="../../images/experts.png" alt="Every token picks 8 of 256 experts. After sorting, each expert is unpacked once and serves all tokens that picked it">
+
+  <h2>Watch it guess a word</h2>
+  <p>Here's the whole trip in nine steps. The small label on each one is the real name of the part, if you want to look it up. Give the model the start of a sentence and watch how it picks what comes next.</p>
+
+  <div id="walk" class="walk" tabindex="0" aria-label="How the model guesses the next word, step by step">
+    <p class="sentence"><span>The</span><span>capital</span><span>of</span><span>France</span><span>is</span> <span class="blank">&nbsp;</span></p>
+    <div class="pic" id="pic" aria-hidden="true"></div>
+    <div aria-live="polite">
+      <div class="tag" id="walk-tag"></div>
+      <h3 id="walk-title"></h3>
+      <p class="say" id="walk-text"></p>
+    </div>
+    <div class="walk-nav">
+      <button type="button" id="prev">← back</button>
+      <span class="dots" id="dots"></span>
+      <button type="button" id="next">next →</button>
+    </div>
+  </div>
+  <p class="meta">Simplified. The real thing does more bookkeeping between these steps, and repeats some of them in every layer.</p>
+
+  <h2>Sources</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/2608.30320">On the Design of Qwen3.8-Next Architecture</a>, Qwen Team, August 2026</li>
+    <li><a href="https://huggingface.co/Qwen/Qwen4-35B-A3B">Qwen4-35B-A3B model card</a></li>
+    <li><a href="https://huggingface.co/blog/qwen4">Welcome Qwen 4</a>, Hugging Face blog</li>
+    <li><a href="https://huggingface.co/docs/transformers/en/model_doc/qwen4_exp">Qwen4 in transformers</a></li>
+  </ul>
+</div>
+<script src="walk.js"></script>
+</body>
+</html>
