@@ -68,6 +68,9 @@ class Profile {
     int runs_ = 0;
 };
 
+// What of a record to encode, all of it or one side of its split.
+enum class Part : std::uint8_t { kAll, kBeforeSplit, kFromSplit };
+
 // Records the dispatches of one token with Metal's own calls, then encodes them so that dispatches
 // which do not depend on each other run at the same time. The record is kept from token to token.
 // The steps and what they depend on never change, only some arguments, offsets and sizes do, and
@@ -92,6 +95,10 @@ class Encoder {
     void dispatchThreads(MTL::Size threads, MTL::Size per_group);
     void dispatchThreadgroups(MTL::Size groups, MTL::Size per_group);
 
+    // The next dispatches run after all recorded so far, and encode() can put the two sides into
+    // command buffers of their own, so that the second can wait. Once per record.
+    void split() { split_batch_ = batches_.size(), split_dispatch_ = dispatches_.size(); }
+
     // The number of dispatches so far, the position of the next one.
     std::size_t size() const { return dispatches_.size(); }
 
@@ -103,7 +110,7 @@ class Encoder {
 
     // Encodes everything recorded into cb. With a profile it keeps the recorded order, one step at
     // a time, so each group's time is its own.
-    void encode(MTL::CommandBuffer *cb, Profile *profile) const;
+    void encode(MTL::CommandBuffer *cb, Profile *profile, Part part = Part::kAll) const;
 
   private:
     static constexpr std::size_t kMaxIndex = 8;  // buffer indices a kernel may use
@@ -142,12 +149,16 @@ class Encoder {
     std::optional<std::size_t> at_; // the next dispatch to replace
     std::vector<Dispatch> dispatches_;
     std::vector<std::vector<std::size_t>> batches_; // indices into dispatches_
+    std::size_t split_batch_ = 0; // the first batch and the first dispatch after split()
+    std::size_t split_dispatch_ = 0;
     std::unordered_map<const MTL::Buffer *, Free> free_;
 };
 
 // A command buffer with everything enc holds, ready for run_pass. The caller owns it until then.
-// profile may be nullptr.
-MTL::CommandBuffer *encode_pass(MTL::CommandQueue *queue, const Encoder &enc, Profile *profile);
+// profile may be nullptr. With wait, the GPU does not start it before wait has reached value.
+MTL::CommandBuffer *encode_pass(MTL::CommandQueue *queue, const Encoder &enc, Profile *profile,
+                                Part part = Part::kAll, const MTL::SharedEvent *wait = nullptr,
+                                std::uint64_t value = 0);
 
 // Waits for a committed cb and releases it. Returns its GPU time in ms, or -1 if it failed.
 double finish_pass(MTL::CommandBuffer *cb, Profile *profile);

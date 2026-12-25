@@ -15,7 +15,7 @@ namespace qwen4 {
 // uses the same ones. The states and caches stay in the layers' own buffers.
 struct BatchBuffers {
     MTL::Buffer *tokens;   // uint32 token ids
-    MTL::Buffer *ple_rows; // uint32, 16 per token
+    MTL::Buffer *ple_rows; // the PLE table's 16 rows of each token, copied by the CPU
     MTL::Buffer *streams;  // a layer's input and output
     MTL::Buffer *combined; // the streams after the attention block
     MTL::Buffer *normed;   // hc_norm

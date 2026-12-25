@@ -7,6 +7,8 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <utility>
 #include <variant>
 
@@ -125,7 +127,7 @@ Pipelines Engine::load_pipelines() {
         .moe_router = load("ffn.metal", "moe_router"),
         .expert_matvec = load("q4k_matvec.metal", "q4k_matvec_id"),
         .moe_combine = load("ffn.metal", "moe_combine"),
-        .ple_lookup = load("ple.metal", "ple_lookup"),
+        .ple_unpack = load("ple.metal", "ple_unpack"),
         .ple_gate_value = load("ple.metal", "ple_gate"),
         .ple_conv = load("ple.metal", "ple_conv"),
         .split_q_gate = load("qsa.metal", "split_q_gate"),
@@ -177,12 +179,32 @@ Pipelines Engine::load_pipelines() {
     };
 }
 
-// The weights on the GPU, one no-copy buffer per shard.
-Weights Engine::map_weights(const gguf::Model &f) {
-    Weights w;
-    for (const gguf::File &shard : f.shards) {
-        w.shards.push_back(buffers_.emplace_back(
-            new_no_copy_buffer(device_, shard.map.data(), shard.map.mapped_size())));
+// The weights on the GPU. No buffer holds the PLE table.
+// note(johnkimec): Metal keeps the whole of a buffer in memory once it is bound, and the table is
+// 11.5 GB of which a token reads 16 rows. the CPU copies those, llama.cpp reads them on the CPU
+// too. what is left of the table's shard is cut at whole pages, as a no-copy buffer has to be.
+Weights Engine::map_weights(const gguf::Model &f, const gguf::Tensor &table) {
+    const auto page = static_cast<std::uint64_t>(getpagesize());
+    const std::uint64_t end = table.offset + table.nbytes;
+    Weights w{.shards = {},
+              .after_table = nullptr,
+              .table_shard = table.shard,
+              .after_offset = end / page * page};
+    const auto map = [&](const std::uint8_t *data, std::uint64_t bytes) {
+        return buffers_.emplace_back(new_no_copy_buffer(device_, data, bytes));
+    };
+    for (std::uint32_t i = 0; i < f.shards.size(); ++i) {
+        const gguf::Mapping &m = f.shards[i].map;
+        if (i != table.shard) {
+            w.shards.push_back(map(m.data(), m.mapped_size()));
+            continue;
+        }
+        w.shards.push_back(map(m.data(), (table.offset + page - 1) / page * page));
+        w.after_table = map(m.data() + w.after_offset, m.mapped_size() - w.after_offset);
+        // note(johnkimec): no reading ahead in the table, its rows are read one by one. llama.cpp
+        // says the same about it (lazy_ranges in src/llama-mmap.cpp).
+        posix_madvise(const_cast<std::uint8_t *>(m.data()) + (table.offset / page * page),
+                      w.after_offset - (table.offset / page * page), POSIX_MADV_RANDOM);
     }
     return w;
 }
@@ -220,10 +242,12 @@ Engine::Engine(const gguf::Model &f, const Config &config, const EngineOptions &
       device_(default_device()),
       profile_(opts.profile ? std::optional<Profile>(std::in_place, device_, opts.profile_kernels)
                             : std::nullopt),
-      p_(load_pipelines()), queue_(device_->newCommandQueue()), weights_(map_weights(f)),
-      token_(new_floats(1)), x_(new_floats(kEmbd)), streams_(new_floats(kHc)),
+      p_(load_pipelines()), queue_(device_->newCommandQueue()), token_(new_floats(1)),
+      x_(new_floats(kEmbd)), streams_(new_floats(kHc)),
       ple_(make_ple(f, [this](std::uint32_t n) { return new_floats(n); })),
       ple_hash_(read_ple_hash(f.meta(), ple_.table.ne[1])),
+      ple_table_(f.shards.at(ple_.table.shard).map.data() + ple_.table.offset),
+      weights_(map_weights(f, ple_.table)), rows_ready_(device_->newSharedEvent()),
       layers_(make_layers(f, opts.ref_f16_inputs)),
       head_mix_(mix_buffers([this](std::uint32_t n) { return new_floats(n); })),
       logits_(new_floats(static_cast<std::uint32_t>(vocab_))),
@@ -244,7 +268,7 @@ Engine::Engine(const gguf::Model &f, const Config &config, const EngineOptions &
                         .blocks = new_floats(kBatch * kTopBlocks)};
         }
     }
-    if (std::ranges::find(buffers_, nullptr) != buffers_.end()) {
+    if (std::ranges::find(buffers_, nullptr) != buffers_.end() || rows_ready_ == nullptr) {
         throw std::runtime_error("buffer allocation failed");
     }
 
@@ -274,6 +298,7 @@ Engine::~Engine() {
         b->release();
     }
     queue_->release();
+    rows_ready_->release();
     for (MTL::ComputePipelineState *pso : loaded_) {
         pso->release();
     }
@@ -425,6 +450,8 @@ void Engine::record(Plan &plan, std::uint32_t pos) {
     MTL::Buffer *in = streams_; // each layer's input, the output of the one before
     for (std::size_t i = 0; i < n_layers; ++i) {
         if (i == kPleLayer) {
+            // PLE is the first to read ple_.rows, so a step can be cut before it.
+            enc.split();
             encode_ple(enc, p_, weights_, ple_, in, config_.eps);
             in = ple_.streams;
         }
@@ -453,8 +480,7 @@ void Engine::record(Plan &plan, std::uint32_t pos) {
     }
 }
 
-// The command buffer of one step.
-MTL::CommandBuffer *Engine::encode_step(std::size_t pos) {
+const Encoder &Engine::plan_step(std::size_t pos) {
     if (pos >= max_tokens_) {
         throw std::logic_error("no step at position " + std::to_string(pos) +
                                ", the caches are full");
@@ -473,16 +499,21 @@ MTL::CommandBuffer *Engine::encode_step(std::size_t pos) {
         encode_pick(plan.enc, at);
     }
     plan.enc.end_rewrite();
-    return encode_pass(queue_, plan.enc, profile());
+    return plan.enc;
 }
 
-// The token and its PLE rows, which the next step reads.
+// The command buffer of one step.
+MTL::CommandBuffer *Engine::encode_step(std::size_t pos) {
+    return encode_pass(queue_, plan_step(pos), profile());
+}
+
+// The token and its rows of the PLE table, which the step reads.
 // note(johnkimec): hashed on the CPU as llama.cpp does. it needs only the token ids, which the CPU
 // has before the step starts.
 void Engine::set_inputs(std::span<const std::uint32_t> seen) {
     std::memcpy(token_->contents(), &seen.back(), sizeof(std::uint32_t));
     const auto rows = ple_rows(ple_hash_, seen);
-    std::memcpy(ple_.row_ids->contents(), rows.data(), sizeof(rows));
+    copy_ple_rows(ple_table_, rows, ple_.rows->contents());
 }
 
 void Engine::read_batch(std::span<const std::uint32_t> seen, std::size_t n, bool output) {
@@ -493,11 +524,13 @@ void Engine::read_batch(std::span<const std::uint32_t> seen, std::size_t n, bool
     }
     used_rows_ = std::max(used_rows_, seen.size());
     std::memcpy(batch_->tokens->contents(), &seen[first], n * sizeof(std::uint32_t));
+    std::vector<std::uint32_t> row_ids;
+    row_ids.reserve(n * kPleHeads);
     for (std::size_t t = 0; t < n; ++t) {
         const auto rows = ple_rows(ple_hash_, seen.first(first + t + 1));
-        std::memcpy(static_cast<char *>(batch_->ple_rows->contents()) + (t * sizeof(rows)),
-                    rows.data(), sizeof(rows));
+        row_ids.insert(row_ids.end(), rows.begin(), rows.end());
     }
+    copy_ple_rows(ple_table_, row_ids, batch_->ple_rows->contents());
     Encoder enc(access_);
     const std::uint32_t last_row =
         encode_batch(enc, p_, weights_, *batch_,
@@ -553,14 +586,36 @@ void Engine::start_picks(std::span<const std::uint32_t> seen) {
     running_->commit();
 }
 
+// note(johnkimec): the next step reads the PLE rows of the token that the running one picks, and
+// the CPU copies them. it is queued in two command buffers. the first, the embedding and layer 0,
+// does not need the rows. the second waits for rows_ready_ before it starts, and the first one runs
+// meanwhile. that costs 0.45 ms per token over a table that stays in memory. measured on the real
+// model, one command buffer that waits costs 0.7 ms, and one queued after the copy about 2 ms,
+// most of it the driver getting it ready.
 Engine::Pick Engine::next_pick(bool more) {
-    MTL::CommandBuffer *queued = nullptr;
+    MTL::CommandBuffer *first_part = nullptr;
+    MTL::CommandBuffer *rest = nullptr;
     if (more) {
-        queued = encode_step(running_pos_ + 1);
-        queued->commit();
+        const Encoder &enc = plan_step(running_pos_ + 1);
+        first_part = encode_pass(queue_, enc, nullptr, Part::kBeforeSplit);
+        first_part->commit();
+        rest = encode_pass(queue_, enc, nullptr, Part::kFromSplit, rows_ready_, ++rows_ticket_);
+        rest->commit();
     }
-    const double gpu_ms = finish_pass(running_, nullptr);
-    running_ = queued;
+    // Waits for the last part first, the one before it is then done too.
+    double gpu_ms = finish_pass(running_, nullptr);
+    if (first_part_ != nullptr) {
+        const double first_ms = finish_pass(first_part_, nullptr);
+        gpu_ms = gpu_ms < 0 || first_ms < 0 ? -1.0 : gpu_ms + first_ms;
+    }
+    first_part_ = first_part;
+    running_ = rest;
+    // Signalled even after a failure, or the queued step would wait for ever.
+    if (rest != nullptr) {
+        const auto *row_ids = static_cast<const std::uint32_t *>(ple_.row_ids->contents());
+        copy_ple_rows(ple_table_, {row_ids, kPleHeads}, ple_.rows->contents());
+        rows_ready_->setSignaledValue(rows_ticket_);
+    }
     if (gpu_ms < 0) {
         throw std::runtime_error("the GPU failed at position " + std::to_string(running_pos_));
     }
@@ -570,6 +625,9 @@ Engine::Pick Engine::next_pick(bool more) {
 void Engine::stop_picks() {
     if (running_ != nullptr) {
         finish_pass(std::exchange(running_, nullptr), nullptr);
+    }
+    if (first_part_ != nullptr) {
+        finish_pass(std::exchange(first_part_, nullptr), nullptr);
     }
 }
 

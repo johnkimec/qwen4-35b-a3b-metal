@@ -33,7 +33,7 @@ constexpr std::uint32_t kAttnPart = kAttnDim + 4;
 // qsa_attn_top. A token reads kTopBlocks blocks and up to 3 cells after the last full one, in
 // chunks of 32 cells. A SIMD group takes this many chunks, one of them alone or 4 in a batch.
 // note(johnkimec): 1 so that a single token fills the GPU (130 SIMD groups), 4 so that a batch
-// leaves less for the merge (145 MB instead of 613 MB).
+// leaves less for the merge.
 constexpr std::uint32_t kTopChunks = (kTopBlocks * kIdxBlock / kAttnChunk) + 1; // 65
 constexpr std::uint32_t kTopRunBatch = 4;
 // Parts per query for qsa_attn_merge, which reads 8 at a time.
@@ -41,6 +41,12 @@ constexpr std::uint32_t top_parts(std::uint32_t run) {
     return round_up((kTopChunks + run - 1) / run, 8);
 }
 static_assert(top_parts(kTopRunBatch) <= kKeepAll / kAttnChunk);
+// Tokens of a batch that attention and its merge go through at a time, so that attn_parts only has
+// to hold theirs.
+// note(johnkimec): with all 512 tokens at once it was 545 MB, more than all other buffers of a
+// batch together. now 68 MB.
+constexpr std::uint32_t kAttnRun = 64;
+static_assert(kAttnRun % kAttnTokens == 0);
 constexpr std::uint32_t kScoreChunk = 32;  // blocks per SIMD group in indexer_scores
 constexpr std::uint32_t kTopThreads = 256; // per token in top_blocks
 constexpr std::uint32_t kBatchStep = 32;   // tokens per matmul threadgroup
@@ -139,11 +145,6 @@ struct ExpertArgs {
 struct CombineArgs {
     std::uint32_t n_embd;
     std::uint32_t n_used;
-};
-
-// Same layout as PleLookupArgs in ple.metal.
-struct PleLookupArgs {
-    std::uint32_t head_dim;
 };
 
 // Same layout as PleGateArgs in ple.metal.

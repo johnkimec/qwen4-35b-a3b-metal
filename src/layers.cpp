@@ -1,9 +1,12 @@
 #include "layers.h"
 
 #include <algorithm>
+#include <cstring>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <sys/mman.h>
+#include <unistd.h>
 
 namespace qwen4 {
 
@@ -257,6 +260,7 @@ Ple make_ple(const gguf::Model &f, const NewFloats &floats) {
         .norm_conv_w = get("ple_norm_conv.weight", Type::F32, kHc, 1),
         .conv_w = get("ple_conv1d.weight", Type::BF16, kPleTaps, kHc),
         .row_ids = floats(kPleHeads),
+        .rows = floats(kPleHeads * kPleRowFloats),
         .embd = floats(kPleEmbd),
         .key = floats(kHc),
         .value = floats(kEmbd),
@@ -295,6 +299,24 @@ PleHash read_ple_hash(const gguf::File &f, std::uint64_t n_rows) {
         }
     }
     return h;
+}
+
+void copy_ple_rows(const std::uint8_t *table, std::span<const std::uint32_t> rows, void *out) {
+    const auto page = static_cast<std::uintptr_t>(getpagesize());
+    const auto row = [&](std::uint32_t id) { return table + (std::size_t{id} * kPleRowBytes); };
+    // note(johnkimec): all asked for first, so rows still on disk are read at the same time.
+    // llama.cpp does the same (llama_prefetch_rows in src/llama-impl.cpp).
+    for (const std::uint32_t id : rows) {
+        const std::uint8_t *at = row(id);
+        const std::uintptr_t in_page = reinterpret_cast<std::uintptr_t>(at) & (page - 1);
+        posix_madvise(const_cast<std::uint8_t *>(at - in_page), in_page + kPleRowBytes,
+                      POSIX_MADV_WILLNEED);
+    }
+    auto *to = static_cast<std::uint8_t *>(out);
+    for (const std::uint32_t id : rows) {
+        std::memcpy(to, row(id), kPleRowBytes);
+        to += kPleRowBytes;
+    }
 }
 
 std::array<std::uint32_t, kPleHeads> ple_rows(const PleHash &h,

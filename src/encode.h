@@ -14,12 +14,20 @@
 
 namespace qwen4 {
 
-// The weights on the GPU, one no-copy buffer per shard.
+// The weights on the GPU, no-copy buffers over the mapped shards. The PLE table is in none of them,
+// so its shard has two.
 struct Weights {
-    std::vector<MTL::Buffer *> shards;
+    std::vector<MTL::Buffer *> shards; // of the table's shard, only what is before the table
+    MTL::Buffer *after_table;          // what comes after it in that shard
+    std::uint32_t table_shard;
+    std::uint64_t after_offset; // where after_table starts in the file
 
-    // Binds tensor t at its place in its shard.
+    // Binds tensor t, any but the table, at its place in its shard.
     void bind(Encoder &enc, const gguf::Tensor &t, NS::UInteger index) const {
+        if (t.shard == table_shard && t.offset >= after_offset) {
+            enc.setBuffer(after_table, t.offset - after_offset, index);
+            return;
+        }
         enc.setBuffer(shards.at(t.shard), t.offset, index);
     }
 };
@@ -83,7 +91,7 @@ struct Pipelines {
     MTL::ComputePipelineState *moe_router;
     MTL::ComputePipelineState *expert_matvec;
     MTL::ComputePipelineState *moe_combine;
-    MTL::ComputePipelineState *ple_lookup;
+    MTL::ComputePipelineState *ple_unpack;
     MTL::ComputePipelineState *ple_gate_value;
     MTL::ComputePipelineState *ple_conv;
     MTL::ComputePipelineState *split_q_gate;

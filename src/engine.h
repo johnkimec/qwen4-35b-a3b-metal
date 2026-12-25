@@ -5,7 +5,7 @@
 // blend (build_hc_mix), its block, hc_combine into the streams, the FFN blend (build_hc_mix again),
 // the MoE FFN (build_layer_ffn) and its hc_combine. The block is DeltaNet (build_layer_attn_linear)
 // in 3 of 4 layers and QSA (build_layer_attn) in the 4th. Layer 1 starts with PLE (build_ple),
-// which adds to its input streams. All in one command buffer per step.
+// which adds to its input streams. One command buffer per step, two for one that next_pick queues.
 #pragma once
 
 #include "batch.h"
@@ -114,7 +114,7 @@ class Engine {
 
   private:
     Pipelines load_pipelines();
-    Weights map_weights(const gguf::Model &f);
+    Weights map_weights(const gguf::Model &f, const gguf::Tensor &table);
     MTL::Buffer *new_floats(std::uint32_t n);
     std::vector<Layer> make_layers(const gguf::Model &f, bool ref_f16_inputs);
 
@@ -128,6 +128,8 @@ class Engine {
     void encode_qsa_layer(Encoder &enc, std::size_t i, std::uint32_t pos);
     void encode_head(Encoder &enc, MTL::Buffer *in);
     void encode_pick(Encoder &enc, std::uint32_t pos);
+    // What the step at pos runs, with the plan rewritten for pos.
+    const Encoder &plan_step(std::size_t pos);
     MTL::CommandBuffer *encode_step(std::size_t pos);
     void set_inputs(std::span<const std::uint32_t> seen);
     void drop_steps();
@@ -154,13 +156,16 @@ class Engine {
     Pipelines p_;
     MTL::CommandQueue *queue_;
     std::vector<MTL::Buffer *> buffers_; // all of them, to check and release
-    Weights weights_;
-
-    MTL::Buffer *token_; // one uint32
+    MTL::Buffer *token_;                 // one uint32
     MTL::Buffer *x_;
     MTL::Buffer *streams_; // hc_init, layer 0's input
     Ple ple_;
     PleHash ple_hash_;
+    const std::uint8_t *ple_table_; // the first byte of the PLE table, in the mapped file
+    Weights weights_;
+    // note(johnkimec): signalled when the CPU has copied the rows that a queued step reads.
+    MTL::SharedEvent *rows_ready_;
+    std::uint64_t rows_ticket_ = 0; // the value the last queued step waits for
     std::vector<Layer> layers_;
     HcMixBuffers head_mix_; // norm, hc_norm, hc_gate, result_norm
     MTL::Buffer *logits_;
@@ -176,8 +181,9 @@ class Engine {
     MTL::Buffer *last_streams_ = nullptr; // the last layer's output
     bool picks_;
 
-    MTL::CommandBuffer *next_ = nullptr;    // the next step, encoded by step()
-    MTL::CommandBuffer *running_ = nullptr; // the step next_pick waits for
+    MTL::CommandBuffer *next_ = nullptr;       // the next step, encoded by step()
+    MTL::CommandBuffer *running_ = nullptr;    // the step next_pick waits for, or its second part
+    MTL::CommandBuffer *first_part_ = nullptr; // and its first part, if it is in two
     std::size_t running_pos_ = 0;
     std::size_t used_rows_ = 0; // the first rows of the caches, the others are still 0
 

@@ -239,7 +239,6 @@ void encode_top_attn(Encoder &enc, const Pipelines &p, const QsaBuffers &cache, 
     const TopArgs score_args{t.pos, t.row, run, n_parts,
                              1.0F / std::sqrt(static_cast<float>(kIdxDim))};
     const float attn_scale = 1.0F / std::sqrt(static_cast<float>(kAttnDim));
-    const TopArgs attn_args{t.pos, t.row, run, n_parts, attn_scale};
     const AttnArgs merge_args{kQHeads, kKvHeads, kAttnDim, n_parts * kAttnChunk, attn_scale};
 
     enc.setComputePipelineState(p.indexer_scores);
@@ -257,22 +256,29 @@ void encode_top_attn(Encoder &enc, const Pipelines &p, const QsaBuffers &cache, 
     enc.setBytes(&score_args, sizeof(score_args), 2);
     enc.dispatchThreadgroups(MTL::Size(t.n_tokens, 1, 1), MTL::Size(kTopThreads, 1, 1));
 
-    enc.setComputePipelineState(p.qsa_attn_top);
-    enc.setBuffer(t.q, 0, 0);
-    enc.setBuffer(cache.k_cache, 0, 1);
-    enc.setBuffer(cache.v_cache, 0, 2);
-    enc.setBuffer(t.blocks, 0, 3);
-    enc.setBuffer(t.parts, 0, 4);
-    enc.setBytes(&attn_args, sizeof(attn_args), 5);
-    enc.dispatchThreadgroups(MTL::Size(n_parts, NS::UInteger{t.n_tokens} * kKvHeads, 1),
-                             MTL::Size(kSimdWidth, 1, 1));
+    // The attention and its merge, kAttnRun tokens at a time.
+    for (std::uint32_t first = 0; first < t.n_tokens; first += kAttnRun) {
+        const std::uint32_t n = std::min(kAttnRun, t.n_tokens - first);
+        const std::size_t offset = std::size_t{first} * kAttnOut * sizeof(float);
+        const TopArgs attn_args{t.pos + first, t.row, run, n_parts, attn_scale};
 
-    enc.setComputePipelineState(p.qsa_attn_merge);
-    enc.setBuffer(t.parts, 0, 0);
-    enc.setBuffer(t.pregate, 0, 1);
-    enc.setBytes(&merge_args, sizeof(merge_args), 2);
-    enc.dispatchThreadgroups(MTL::Size(NS::UInteger{t.n_tokens} * kQHeads, 1, 1),
-                             MTL::Size(kSimdWidth, 1, 1));
+        enc.setComputePipelineState(p.qsa_attn_top);
+        enc.setBuffer(t.q, offset, 0);
+        enc.setBuffer(cache.k_cache, 0, 1);
+        enc.setBuffer(cache.v_cache, 0, 2);
+        enc.setBuffer(t.blocks, std::size_t{first} * kTopBlocks * sizeof(std::uint32_t), 3);
+        enc.setBuffer(t.parts, 0, 4);
+        enc.setBytes(&attn_args, sizeof(attn_args), 5);
+        enc.dispatchThreadgroups(MTL::Size(n_parts, NS::UInteger{n} * kKvHeads, 1),
+                                 MTL::Size(kSimdWidth, 1, 1));
+
+        enc.setComputePipelineState(p.qsa_attn_merge);
+        enc.setBuffer(t.parts, 0, 0);
+        enc.setBuffer(t.pregate, offset, 1);
+        enc.setBytes(&merge_args, sizeof(merge_args), 2);
+        enc.dispatchThreadgroups(MTL::Size(NS::UInteger{n} * kQHeads, 1, 1),
+                                 MTL::Size(kSimdWidth, 1, 1));
+    }
 }
 
 namespace {
@@ -519,7 +525,6 @@ void encode_layer(Encoder &enc, const Pipelines &p, const Weights &weights, cons
 
 void encode_ple(Encoder &enc, const Pipelines &p, const Weights &weights, const Ple &e,
                 MTL::Buffer *in, float eps) {
-    const PleLookupArgs ple_lookup_args{kPleHeadDim};
     const NormArgs stream_norm_args{kEmbd, eps};
     const EltArgs stream_mul_args{kHc, 0.0F};
     const PleGateArgs ple_gate_args{kEmbd, 1.0F / std::sqrt(static_cast<float>(kEmbd)), kPleMinAbs};
@@ -542,11 +547,9 @@ void encode_ple(Encoder &enc, const Pipelines &p, const Weights &weights, const 
 
     enc.group("rest");
     // ple_embd: the 16 rows picked by the n-gram hash. Layer 1 reads it.
-    enc.setComputePipelineState(p.ple_lookup);
-    weights.bind(enc, e.table, 0);
-    enc.setBuffer(e.row_ids, 0, 1);
-    enc.setBuffer(e.embd, 0, 2);
-    enc.setBytes(&ple_lookup_args, sizeof(ple_lookup_args), 3);
+    enc.setComputePipelineState(p.ple_unpack);
+    enc.setBuffer(e.rows, 0, 0);
+    enc.setBuffer(e.embd, 0, 1);
     dispatch_elementwise(enc, kPleEmbd);
 
     // Layer 1's PLE. The key (2048 -> 8192) and the value (2048 -> 2048) come from ple_embd,

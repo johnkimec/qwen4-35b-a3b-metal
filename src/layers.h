@@ -233,7 +233,8 @@ struct Ple {
     const gguf::Tensor &norm_query_w;
     const gguf::Tensor &norm_conv_w;
     const gguf::Tensor &conv_w;
-    MTL::Buffer *row_ids; // uint32 row numbers
+    MTL::Buffer *row_ids; // uint32 row numbers, as the GPU picked them for the next token
+    MTL::Buffer *rows;    // the 16 rows of the table themselves, copied by the CPU
     MTL::Buffer *embd;
     MTL::Buffer *key;
     MTL::Buffer *value;
@@ -255,6 +256,10 @@ Ple make_ple(const gguf::Model &f, const NewFloats &floats);
 // Reads the hash constants. Throws if a key is missing, has the wrong length, or gives a head rows
 // past n_rows, the row count of per_layer_token_embd.
 PleHash read_ple_hash(const gguf::File &f, std::uint64_t n_rows);
+
+// Copies the rows of the PLE table numbered in rows to out, end to end, kPleRowBytes each. table is
+// its first byte in the mapped file, and every number must be a row of it.
+void copy_ple_rows(const std::uint8_t *table, std::span<const std::uint32_t> rows, void *out);
 
 // The table row of each PLE head for the last token in seen, which holds every token so far
 // (llm_graph_input_qwen4exp_ple::set_input). Heads 0 to 7 hash the last 2 tokens, 8 to 15 the

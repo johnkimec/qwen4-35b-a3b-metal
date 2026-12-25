@@ -12,7 +12,7 @@ BatchBuffers batch_buffers(const NewFloats &floats, std::uint32_t n_experts,
     constexpr std::uint32_t kBlocks = kBatch / kIdxBlock;
     return BatchBuffers{
         .tokens = batch(1),
-        .ple_rows = batch(kPleHeads),
+        .ple_rows = batch(kPleHeads * kPleRowFloats),
         .streams = batch(kHc),
         .combined = batch(kHc),
         .normed = batch(kHc),
@@ -45,7 +45,7 @@ BatchBuffers batch_buffers(const NewFloats &floats, std::uint32_t n_experts,
         .score = n_cells > kKeepAll ? batch(n_cells / kIdxBlock) : floats(1),
         .blocks = n_cells > kKeepAll ? batch(kTopBlocks) : floats(1),
         .score_row = n_cells / kIdxBlock,
-        .attn_parts = batch(kQHeads * (kKeepAll / kAttnChunk) * kAttnPart),
+        .attn_parts = floats(kAttnRun * kQHeads * (kKeepAll / kAttnChunk) * kAttnPart),
         .pregate = batch(kAttnOut),
         .gate_sig = batch(kAttnOut),
         .gated = batch(kAttnOut),
@@ -151,15 +151,12 @@ class BatchEncoder {
 
     // PLE before layer 1. Leaves the streams in b.ple_streams, which layer 1 reads.
     void ple(const Ple &e) {
-        const PleLookupArgs lookup_args{kPleHeadDim};
         const PleGateArgs gate_args{kEmbd, 1.0F / std::sqrt(static_cast<float>(kEmbd)), kPleMinAbs};
         const PleConvBatchArgs conv_args{n_, kHc};
         enc_.group("rest");
-        enc_.setComputePipelineState(p_.ple_lookup);
-        weights_.bind(enc_, e.table, 0);
-        enc_.setBuffer(b_.ple_rows, 0, 1);
-        enc_.setBuffer(b_.ple_embd, 0, 2);
-        enc_.setBytes(&lookup_args, sizeof(lookup_args), 3);
+        enc_.setComputePipelineState(p_.ple_unpack);
+        enc_.setBuffer(b_.ple_rows, 0, 0);
+        enc_.setBuffer(b_.ple_embd, 0, 1);
         dispatch_elementwise(enc_, n_ * kPleEmbd);
 
         matmul(e.key_w, b_.ple_embd, b_.ple_key);
@@ -473,28 +470,33 @@ class BatchEncoder {
         matmul(*w.out, b_.gated, b_.block_out);
     }
 
-    // attn_pregate where every block is kept.
+    // attn_pregate where every block is kept, kAttnRun tokens at a time.
     void attn_all(const QsaBuffers &cache) {
         const std::uint32_t n_cells = active_cells(t_.pos + n_);
         const AttnArgs attn_args{kQHeads, kKvHeads, kAttnDim, n_cells,
                                  1.0F / std::sqrt(static_cast<float>(kAttnDim))};
-        enc_.setComputePipelineState(p_.qsa_attn_batch);
-        enc_.setBuffer(b_.q_rope, 0, 0);
-        enc_.setBuffer(cache.k_cache, 0, 1);
-        enc_.setBuffer(cache.v_cache, 0, 2);
-        enc_.setBuffer(b_.attn_parts, 0, 3);
-        enc_.setBytes(&attn_args, sizeof(attn_args), 4);
-        enc_.setBytes(&t_.pos, sizeof(t_.pos), 5);
-        enc_.dispatchThreadgroups(
-            MTL::Size(n_cells / kAttnChunk,
-                      NS::UInteger{(n_ + kAttnTokens - 1) / kAttnTokens} * kKvHeads, 1),
-            MTL::Size(kSimdWidth, 1, 1));
-        enc_.setComputePipelineState(p_.qsa_attn_merge);
-        enc_.setBuffer(b_.attn_parts, 0, 0);
-        enc_.setBuffer(b_.pregate, 0, 1);
-        enc_.setBytes(&attn_args, sizeof(attn_args), 2);
-        enc_.dispatchThreadgroups(MTL::Size(NS::UInteger{n_} * kQHeads, 1, 1),
-                                  MTL::Size(kSimdWidth, 1, 1));
+        for (std::uint32_t first = 0; first < n_; first += kAttnRun) {
+            const std::uint32_t n = std::min(kAttnRun, n_ - first);
+            const std::uint32_t pos = t_.pos + first;
+            const std::size_t offset = std::size_t{first} * kAttnOut * sizeof(float);
+            enc_.setComputePipelineState(p_.qsa_attn_batch);
+            enc_.setBuffer(b_.q_rope, offset, 0);
+            enc_.setBuffer(cache.k_cache, 0, 1);
+            enc_.setBuffer(cache.v_cache, 0, 2);
+            enc_.setBuffer(b_.attn_parts, 0, 3);
+            enc_.setBytes(&attn_args, sizeof(attn_args), 4);
+            enc_.setBytes(&pos, sizeof(pos), 5);
+            enc_.dispatchThreadgroups(
+                MTL::Size(n_cells / kAttnChunk,
+                          NS::UInteger{(n + kAttnTokens - 1) / kAttnTokens} * kKvHeads, 1),
+                MTL::Size(kSimdWidth, 1, 1));
+            enc_.setComputePipelineState(p_.qsa_attn_merge);
+            enc_.setBuffer(b_.attn_parts, 0, 0);
+            enc_.setBuffer(b_.pregate, offset, 1);
+            enc_.setBytes(&attn_args, sizeof(attn_args), 2);
+            enc_.dispatchThreadgroups(MTL::Size(NS::UInteger{n} * kQHeads, 1, 1),
+                                      MTL::Size(kSimdWidth, 1, 1));
+        }
     }
 
     // attn_pregate over each token's best blocks.

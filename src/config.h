@@ -78,9 +78,11 @@ constexpr int kPleLayer = 1;              // the only entry of qwen4exp.ple.laye
 constexpr std::uint32_t kPleNgram = 3;    // qwen4exp.ple.ngram_size, tokens hashed together
 constexpr std::uint32_t kPlePerNgram = 8; // qwen4exp.ple.heads_per_ngram
 constexpr std::uint32_t kPleHeads = (kPleNgram - 1) * kPlePerNgram; // 8 for 2-grams, 8 for 3-grams
-constexpr std::uint32_t kPleHeadDim = 128;                  // embedding_length_per_layer_input
-constexpr std::uint32_t kPleEmbd = kPleHeads * kPleHeadDim; // 2048 floats
-constexpr std::uint32_t kPleTaps = 4;                       // qwen4exp.ple.conv_kernel
+constexpr std::uint32_t kPleHeadDim = 128;                    // embedding_length_per_layer_input
+constexpr std::uint32_t kPleEmbd = kPleHeads * kPleHeadDim;   // 2048 floats
+constexpr std::uint32_t kPleRowBytes = kPleHeadDim / 32 * 18; // one IQ4_NL row of the table, 72 B
+constexpr std::uint32_t kPleRowFloats = kPleRowBytes / 4;     // the room a buffer needs for one
+constexpr std::uint32_t kPleTaps = 4;                         // qwen4exp.ple.conv_kernel
 // The conv is dilated by the n-gram size, so it reads back 3, 6 and 9 tokens.
 constexpr std::uint32_t kPleHist = (kPleTaps - 1) * kPleNgram;
 constexpr float kPleMinAbs = 1e-6F; // clamp under the gate's square root, build_ple

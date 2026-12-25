@@ -151,7 +151,7 @@ void Encoder::add(MTL::Size size, MTL::Size per_group, bool threads) {
             }
         }
     };
-    std::size_t batch = 0;
+    std::size_t batch = split_batch_;
     each_buffer([&](const Free &b, bool writes) {
         batch = std::max(batch, writes ? std::max(b.read, b.write) : b.read);
     });
@@ -197,11 +197,17 @@ void Encoder::emit(MTL::ComputeCommandEncoder *enc, const Dispatch &d) {
     }
 }
 
-void Encoder::encode(MTL::CommandBuffer *cb, Profile *profile) const {
+void Encoder::encode(MTL::CommandBuffer *cb, Profile *profile, Part part) const {
+    // The first of what part covers and the one after the last, of a list that split() cuts at cut.
+    const auto range = [part](std::size_t cut, std::size_t size) {
+        return std::pair{part == Part::kFromSplit ? cut : 0,
+                         part == Part::kBeforeSplit ? cut : size};
+    };
     if (profile == nullptr) {
         auto *enc = cb->computeCommandEncoder(MTL::DispatchTypeConcurrent);
-        for (std::size_t i = 0; i < batches_.size(); ++i) {
-            if (i > 0) {
+        const auto [first, end] = range(split_batch_, batches_.size());
+        for (std::size_t i = first; i < end; ++i) {
+            if (i > first) {
                 enc->memoryBarrier(MTL::BarrierScopeBuffers);
             }
             for (const std::size_t d : batches_[i]) {
@@ -213,7 +219,9 @@ void Encoder::encode(MTL::CommandBuffer *cb, Profile *profile) const {
     }
     MTL::ComputeCommandEncoder *enc = nullptr;
     std::string open_key; // what the open encoder is timed as
-    for (const Dispatch &d : dispatches_) {
+    const auto [first, end] = range(split_dispatch_, dispatches_.size());
+    for (std::size_t i = first; i < end; ++i) {
+        const Dispatch &d = dispatches_[i];
         std::string key = d.group;
         if (profile->by_kernel_) {
             key += " / " + profile->names_[d.pso] + " " + std::to_string(d.size.width) + "x" +
@@ -233,12 +241,16 @@ void Encoder::encode(MTL::CommandBuffer *cb, Profile *profile) const {
     }
 }
 
-MTL::CommandBuffer *encode_pass(MTL::CommandQueue *queue, const Encoder &enc, Profile *profile) {
+MTL::CommandBuffer *encode_pass(MTL::CommandQueue *queue, const Encoder &enc, Profile *profile,
+                                Part part, const MTL::SharedEvent *wait, std::uint64_t value) {
     // note(johnkimec): the command buffer and the encoders are autoreleased, so a pool per pass.
     // retain() keeps the command buffer past it.
     NS::AutoreleasePool *pool = NS::AutoreleasePool::alloc()->init();
     MTL::CommandBuffer *cb = queue->commandBuffer()->retain();
-    enc.encode(cb, profile);
+    if (wait != nullptr) {
+        cb->encodeWait(wait, value);
+    }
+    enc.encode(cb, profile, part);
     pool->release();
     return cb;
 }
