@@ -46,7 +46,7 @@
   <img class="fig" src="../../images/lanes.png" alt="Before, one short row filled 8 of 32 lanes and 24 had nothing to do. After, four rows sit side by side and fill all 32">
 
   <p>Putting four rows side by side, and having each group work on several rows at once, took me from
-  <a href="https://github.com/johnkimec/qwen4-35b-a3b-metal/commit/67b850c">38.0 to 44.3 tokens per second</a>.</p>
+  38.0 to 44.3 tokens per second.</p>
 
   <p>The second problem was the unpacking itself. A block of 256 weights starts with 16 bytes of scales, and I was picking those out byte by byte,
   up to 8 reads for 64 weights. Now it's one read:</p>
@@ -66,7 +66,7 @@ uint2((s.x &gt;&gt; shift) &amp; 63u, (s.y &gt;&gt; shift) &amp; 63u)</code></pr
 as_type&lt;half2&gt;((v &amp; 0x000F000Fu) | 0x64006400u) - 1024.0h</code></pre>
 
   <p>Together, those two took the experts from 4.2 to 3.0 ms per token in my benchmark, and the whole engine from
-  <a href="https://github.com/johnkimec/qwen4-35b-a3b-metal/commit/bd2ddd7">55.2 to 58.9 tokens per second</a>. The output didn't change by a single bit.</p>
+  55.2 to 58.9 tokens per second. The output didn't change by a single bit.</p>
 
   <h2>A thousand little waits</h2>
   <p>One token isn't one big calculation. It's more than 1,200 small ones, and my first version ran them strictly one after the other. Every
@@ -76,20 +76,20 @@ as_type&lt;half2&gt;((v &amp; 0x000F000Fu) | 0x64006400u) - 1024.0h</code></pre>
 
   <p>A lot of those steps don't need each other at all. So now I write down all the steps of a token first, look at what each one reads and writes, and
   put it in the earliest group where everything it needs is ready. Steps in the same group run at the same time, and there's only
-  a wait between groups. That was good for <a href="https://github.com/johnkimec/qwen4-35b-a3b-metal/commit/7d23c91">35.9 to 38.0</a>.</p>
+  a wait between groups. That was good for 35.9 to 38.0.</p>
 
   <p>After that I merged small steps into bigger ones. Mixing the model's 4 streams took 7 steps and now takes 3. Two more rounds of that
-  got rid of <a href="https://github.com/johnkimec/qwen4-35b-a3b-metal/commit/e383393">78 waits</a> and then
-  <a href="https://github.com/johnkimec/qwen4-35b-a3b-metal/commit/178583e">another 90</a> per token.</p>
+  got rid of 78 waits and then
+  another 90 per token.</p>
 
   <h2>Attention had the wrong shape</h2>
   <p>Attention looks back at earlier tokens. I had one group of lanes per attention head walking through all of them, which left most of the GPU with nothing to do.
   Splitting each head over 8 groups and adding up their results at the end took me from
-  <a href="https://github.com/johnkimec/qwen4-35b-a3b-metal/commit/19b1634">44.3 to 49.3</a>, and that's the point where I passed llama.cpp.</p>
+  44.3 to 49.3, and that's the point where I passed llama.cpp.</p>
 
   <p>It was still slow on long texts, though. My loop read one earlier token, used it, and then went back to memory for the next one, so it spent
   most of its time waiting. Reading 8 of them before using any took attention from
-  <a href="https://github.com/johnkimec/qwen4-35b-a3b-metal/commit/4bcaea3">3.7 to 1.4 ms per token</a> at around 1,900 tokens.</p>
+  3.7 to 1.4 ms per token at around 1,900 tokens.</p>
 
   <p>So of course I tried the same thing everywhere else. It was useless at best, and the LM head went from 1.6 to 6.0 ms. My best guess is that
   the other parts already have thousands of rows keeping the memory busy, but I never proved it.</p>
@@ -101,7 +101,7 @@ as_type&lt;half2&gt;((v &amp; 0x000F000Fu) | 0x64006400u) - 1024.0h</code></pre>
 
   <p>I got rid of this in pieces. The steps are almost the same for every token, so I only write them down once now. The CPU prepares the next token
   while the GPU is still busy with this one. And finally, the GPU
-  <a href="https://github.com/johnkimec/qwen4-35b-a3b-metal/commit/959ed93">picks the token itself</a>, so the next step is already in the queue
+  picks the token itself, so the next step is already in the queue
   before the current one is done. That last piece alone removed 0.7 ms of doing nothing per token, and went from 61.7 to 64.1 tokens per second.</p>
 
   <p>There's a catch. This only works when you always take the most likely token. <code>chat</code> picks randomly by default, and it still does that on the CPU, so it runs about a tenth slower.</p>
@@ -113,7 +113,7 @@ as_type&lt;half2&gt;((v &amp; 0x000F000Fu) | 0x64006400u) - 1024.0h</code></pre>
   <img class="fig narrow" src="../../images/cores.png" alt="Before, core 1 gets three groups of 4 rows and the other 31 get two. After, 4 cores get 9 rows and the other 28 get 8">
 
   <p>Handing out rows one at a time, plus a small change to how each row is read, got me from
-  <a href="https://github.com/johnkimec/qwen4-35b-a3b-metal/commit/afd745b">65.7 to 68.1</a>.</p>
+  65.7 to 68.1.</p>
 
   <h2>What's left</h2>
   <img class="fig" src="../../images/answer-left.png" alt="Of 14.3 ms per token, fetching the weights takes 9.2 ms, waiting 3.6 ms and the rest 1.5 ms">

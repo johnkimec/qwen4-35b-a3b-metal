@@ -29,7 +29,7 @@
   <img class="fig" src="../../images/batch.png" alt="One token at a time, the same weights are fetched again for every token. In a batch they are fetched once and used for every token">
 
   <p>So the first version of batching read the weights once and used them for 32 tokens. That alone went from
-  <a href="https://github.com/johnkimec/qwen4-35b-a3b-metal/commit/ef6e0f7">57 to 229 tokens per second</a>. llama.cpp was at 729.</p>
+  57 to 229 tokens per second. llama.cpp was at 729.</p>
 
   <h2>Not everything can run in parallel</h2>
   <p>30 of the 40 layers use DeltaNet, which keeps a running summary of the text. Token 5 needs the summary that token 4 left behind, so those have to go in order.
@@ -53,8 +53,8 @@
     <tr><td>256</td><td>5.9</td></tr>
   </table>
 
-  <p>So bigger batches it is. 256 tokens got me to <a href="https://github.com/johnkimec/qwen4-35b-a3b-metal/commit/d2c8f20">439</a>, and 512 tokens with up to 32 sharing an expert got me to
-  <a href="https://github.com/johnkimec/qwen4-35b-a3b-metal/commit/e1e4d92">483</a>. I had expected a lot more from that last one. But even in a batch of 256, half of the experts that get used only have 4 tokens or fewer,
+  <p>So bigger batches it is. 256 tokens got me to 439, and 512 tokens with up to 32 sharing an expert got me to
+  483. I had expected a lot more from that last one. But even in a batch of 256, half of the experts that get used only have 4 tokens or fewer,
   so there isn't much to share.</p>
 
   <h2>Then I had to do actual work</h2>
@@ -75,7 +75,7 @@
   <img class="fig" src="../../images/prompt-parts.png" alt="GPU time to read 512 prompt tokens by part, before, after and for llama.cpp. Experts 422, 283 and 293 ms. DeltaNet matrices 214, 178 and 141 ms. The other parts are smaller">
   <p class="cap">"After" also includes the faster attention math from the next step (738 in the first graph).</p>
 
-  <p>Then I moved the attention math over to 8x8 matrix blocks, which the GPU has special instructions for. That got me to <a href="https://github.com/johnkimec/qwen4-35b-a3b-metal/commit/4703917">738</a>.</p>
+  <p>Then I moved the attention math over to 8x8 matrix blocks, which the GPU has special instructions for. That got me to 738.</p>
 
   <p>The last bit came for free. The cheaper way to unpack experts that I found <a href="../faster-decode/">for decode</a> works here too.</p>
 
