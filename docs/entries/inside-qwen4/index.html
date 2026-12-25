@@ -5,6 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>What's inside Qwen4 · qwen4-35b-a3b-metal</title>
 <meta name="description" content="A plain tour of the Qwen4-35B-A3B architecture, what is new since Qwen3.5, and how much evidence there is that it helps.">
+<meta property="og:type" content="article">
+<meta property="og:title" content="What's inside Qwen4 · qwen4-35b-a3b-metal">
+<meta property="og:description" content="A plain tour of the Qwen4-35B-A3B architecture, what is new since Qwen3.5, and how much evidence there is that it helps.">
+<meta property="og:url" content="https://johnkimec.github.io/qwen4-35b-a3b-metal/entries/inside-qwen4/">
+<meta property="og:image" content="https://johnkimec.github.io/qwen4-35b-a3b-metal/images/card-qwen4.png">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" type="image/svg+xml" href="../../assets/favicon.svg">
 <link rel="stylesheet" href="../../assets/site.css">
 <style>
@@ -83,13 +89,14 @@
   <p>The 30 DeltaNet layers keep a running summary of a fixed size and update it with each token. In my engine that's 2 MB per layer, about 60 MB in total, whether the prompt is ten words or a book.
   The catch is that a summary forgets things. That's why every fourth layer can still go back to the actual tokens.</p>
 
-  <p>Qwen's <a href="https://arxiv.org/abs/2608.30320">design report</a> tried this on small test models with 3 billion active parameters. The average score over nine tests was 49.9 with attention in every layer and 53.8 with the DeltaNet mix.</p>
+  <p>The scores on this page come from Qwen's <a href="https://arxiv.org/abs/2608.30320">design report</a>. It's written about a bigger model, Qwen3.8-Flash-Next, so none of them were measured on the 35B one I run.
+  For DeltaNet the report used small test models with 3 billion active parameters. The average score over nine tests was 49.9 with attention in every layer and 53.8 with the DeltaNet mix.</p>
 
   <h2>Sparse attention: only look at what matters</h2>
   <p>The other 10 layers use what Qwen calls QSA. It cuts the past into blocks of 4 tokens and gives each block one short label. A small scorer reads the labels, picks up to 512 blocks, and attention only looks inside those, plus the newest tokens that don't fill a block yet.
   So a token reads about 2,000 earlier tokens at most, even when the text is a million long. Under that, it reads everything.</p>
 
-  <p>In the report, swapping full attention for QSA moved the average from 75.9 to 76.8, and on long-context tests from 78.8 to 80.9. At a million tokens the attention step itself ran 7.6 times faster on a prompt and 4.9 times faster while answering.
+  <p>On the report's bigger model, swapping full attention for QSA moved the average from 75.9 to 76.8, and on long-context tests from 78.8 to 80.9. At a million tokens the attention step itself ran 7.6 times faster on a prompt and 4.9 times faster while answering.
   That's the attention step on a GPU server, so don't expect the whole model on a Mac to speed up like that.</p>
 
   <p>This cuts how much gets read, but every token is still stored in case a later one wants it.</p>

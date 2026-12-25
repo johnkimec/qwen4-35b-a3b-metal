@@ -4,7 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Decode! · qwen4-35b-a3b-metal</title>
-<meta name="description" content="How my Metal engine for Qwen4-35B-A3B went from 35.9 to 69.8 tokens per second when writing an answer.">
+<meta name="description" content="How my Metal engine for Qwen4-35B-A3B went from 35.9 to 67.3 tokens per second when writing an answer.">
+<meta property="og:type" content="article">
+<meta property="og:title" content="Decode! · qwen4-35b-a3b-metal">
+<meta property="og:description" content="How my Metal engine for Qwen4-35B-A3B went from 35.9 to 67.3 tokens per second when writing an answer.">
+<meta property="og:url" content="https://johnkimec.github.io/qwen4-35b-a3b-metal/entries/faster-decode/">
+<meta property="og:image" content="https://johnkimec.github.io/qwen4-35b-a3b-metal/images/card-decode.png">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" type="image/svg+xml" href="../../assets/favicon.svg">
 <link rel="stylesheet" href="../../assets/site.css">
 </head>
@@ -12,15 +18,15 @@
 <div class="wrap">
   <a class="back" href="../../">← journal</a>
   <h1>Decode!</h1>
-  <div class="meta">Dec 23, 2026</div>
+  <div class="meta">Dec 23, 2026 &middot; numbers updated Dec 24</div>
 
   <p>At the end of <a href="../q4k-unpack/">my first post</a> I wrote that unpacking 4-bit weights is "basically free".
   It wasn't. It turned out to be the most expensive thing my engine did, and fixing it was the biggest win in this post.</p>
 
   <p>Decode is the part where the model writes its answer, one token at a time. My first version that got the right answers
-  did 35.9 tokens per second, and llama.cpp did about 46. Now I'm at 69.8. Here's where the time went.</p>
+  did 35.9 tokens per second, and llama.cpp did about 46. Now I'm at 67.3, and llama.cpp's newest version does 46.3. Here's where the time went.</p>
 
-  <img class="fig" src="../../images/answer-steps.png" alt="Time to write one token: 27.8 ms in my first version, minus 4.9 for experts, 3.3 for waiting between steps, 2.7 for attention, 2.1 for CPU and GPU taking turns, 0.4 for mixing the 4 streams, 14.3 ms now">
+  <img class="fig" src="../../images/answer-steps.png" alt="Time to write one token: 27.8 ms in my first version, minus 4.9 for experts, 3.3 for waiting between steps, 2.7 for attention, 2.1 for CPU and GPU taking turns, 0.4 for mixing the 4 streams, plus 0.4 for saving 12 GB of memory, 14.8 ms now">
 
   <h2>Finding the slow parts</h2>
   <p>Every token has to pull 3.27 GB of weights out of memory, and the best I could get out of my M1 Max was 357 GB per second.
@@ -104,7 +110,7 @@ as_type&lt;half2&gt;((v &amp; 0x000F000Fu) | 0x64006400u) - 1024.0h</code></pre>
   picks the token itself, so the next step is already in the queue
   before the current one is done. That last piece alone removed 0.7 ms of doing nothing per token, and went from 61.7 to 64.1 tokens per second.</p>
 
-  <p>There's a catch. This only works when you always take the most likely token. <code>chat</code> picks randomly by default, and it still does that on the CPU, so it runs about a tenth slower.</p>
+  <p>There's a catch. This only works when you always take the most likely token. <code>chat</code> picks randomly by default, and it still does that on the CPU, so it doesn't get this one.</p>
 
   <h2>One core with too much work</h2>
   <p>This one is easy to miss. One of the mixing steps has 260 rows, and I was handing them out in groups of 4. That's 65 groups, and my GPU has 32 cores. So 31 cores got
@@ -115,11 +121,19 @@ as_type&lt;half2&gt;((v &amp; 0x000F000Fu) | 0x64006400u) - 1024.0h</code></pre>
   <p>Handing out rows one at a time, plus a small change to how each row is read, got me from
   65.7 to 68.1.</p>
 
-  <h2>What's left</h2>
-  <img class="fig" src="../../images/answer-left.png" alt="Of 14.3 ms per token, fetching the weights takes 9.2 ms, waiting 3.6 ms and the rest 1.5 ms">
+  <h2>Where it ended up</h2>
+  <img class="fig" src="../../images/answer-left.png" alt="Of 14.3 ms per token, before the memory change, fetching the weights took 9.2 ms, waiting 3.6 ms and the rest 1.5 ms">
 
-  <p>Almost two thirds of the time is now just reading weights, and I can't make the memory faster. There are 733 waits left, and most of them are real, because
+  <p>Almost two thirds of the time was now just reading weights, and I can't make the memory faster. There were 733 waits left, and most of them are real, because
   the next step needs the result. I measured the most I could save by merging the ones that still look mergeable, and it was about 4%. That's where I stopped.</p>
+
+  <h2>Then I gave 12 GB back</h2>
+  <p>Being faster doesn't count for much if it costs a pile of memory, and when I finally measured it, my engine was using about 35 GB against llama.cpp's 22.
+  The model file has an 11.5 GB lookup table. A token needs 16 short rows of it, 1,152 bytes, and I was keeping the whole thing in GPU memory. llama.cpp leaves it
+  on disk and reads only the rows it needs.</p>
+
+  <p>Now I do the same. The catch is that the GPU picks the next token, so it has to wait a moment while the CPU fetches that token's rows. That cost about 2.5% of
+  writing speed, and memory is now about the same as llama.cpp's: 22.7 GB against 22.3 on a 1,898-token prompt.</p>
 
   <h2>What I took away</h2>
   <ul>

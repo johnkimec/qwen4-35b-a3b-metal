@@ -19,6 +19,7 @@ import matplotlib.pyplot as plt
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "docs" / "images"
 BENCHMARK = ROOT / "baseline" / "benchmark.csv"
+COMPARED = "llama.cpp-5090ef2"  # the older llama.cpp in the file is not drawn
 
 ENGINE, LLAMA, OLD = "tab:blue", "tab:orange", "tab:gray"
 
@@ -36,6 +37,7 @@ ANSWER_STEPS = [
     ("CPU and GPU taking turns", 2.1),  # abb5a65, 959ed93
     ("Mixing the 4 streams", 0.4),  # afd745b
 ]
+TABLE_MS = 0.4  # ms added per answer token by keeping the PLE table out of GPU memory
 
 # GB read and ms per answer token at 4703917 and at afd745b, each part timed on its own.
 ANSWER_PARTS = [
@@ -78,11 +80,9 @@ def read_benchmark():
         for r in csv.DictReader(f):
             if r["round"] != "0":
                 speeds = (float(r["prompt_tok_s"]), float(r["answer_tok_s"]))
-                runs[r["program"].split("-")[0], r["program"], int(r["prompt_tokens"])].append(
-                    speeds
-                )
-    engine = {n: v for (_, p, n), v in runs.items() if p == "engine-2987def"}
-    llama = {n: v for (kind, _, n), v in runs.items() if kind == "llama.cpp"}
+                runs[r["program"], int(r["prompt_tokens"])].append(speeds)
+    engine = {n: v for (p, n), v in runs.items() if p == "engine"}
+    llama = {n: v for (p, n), v in runs.items() if p == COMPARED}
     return engine, llama
 
 
@@ -135,6 +135,8 @@ def answer_steps(engine):
         left -= ms
         bar = ax.barh(label, ms, left=left, color="tab:green")
         ax.bar_label(bar, labels=[f"-{ms}"], padding=4)
+    bar = ax.barh("Saving 12 GB of memory", TABLE_MS, left=left, color="tab:red")
+    ax.bar_label(bar, labels=[f"+{TABLE_MS}"], padding=4)
     ax.bar_label(ax.barh("Now", now, color=ENGINE), fmt="%.1f ms", padding=4)
     ax.invert_yaxis()
     ax.set(title="Time to write one token", xlabel="milliseconds", xlim=(0, 32))
@@ -149,7 +151,7 @@ def answer_left():
         bar = ax.barh("Now", ms, left=left, color=color)
         ax.bar_label(bar, labels=[f"{label}\n{ms} ms"], label_type="center", color="white")
         left += ms
-    ax.set(title="Where the 14.3 ms go", xlabel="milliseconds per token", xlim=(0, 14.3), yticks=[])
+    ax.set(title="Where 14.3 ms went, before the memory change", xlabel="milliseconds per token", xlim=(0, 14.3), yticks=[])
     save(fig, "answer-left")
 
 

@@ -4,7 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Prefill... · qwen4-35b-a3b-metal</title>
-<meta name="description" content="How my Metal engine for Qwen4-35B-A3B went from 57 to 749 tokens per second when reading a prompt.">
+<meta name="description" content="How my Metal engine for Qwen4-35B-A3B went from 57 to 765 tokens per second when reading a prompt.">
+<meta property="og:type" content="article">
+<meta property="og:title" content="Prefill... · qwen4-35b-a3b-metal">
+<meta property="og:description" content="How my Metal engine for Qwen4-35B-A3B went from 57 to 765 tokens per second when reading a prompt.">
+<meta property="og:url" content="https://johnkimec.github.io/qwen4-35b-a3b-metal/entries/faster-prefill/">
+<meta property="og:image" content="https://johnkimec.github.io/qwen4-35b-a3b-metal/images/card-prefill.png">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" type="image/svg+xml" href="../../assets/favicon.svg">
 <link rel="stylesheet" href="../../assets/site.css">
 </head>
@@ -12,14 +18,14 @@
 <div class="wrap">
   <a class="back" href="../../">← journal</a>
   <h1>Prefill...</h1>
-  <div class="meta">Dec 23, 2026</div>
+  <div class="meta">Dec 23, 2026 &middot; numbers updated Dec 24</div>
 
   <p>Prefill is the part where the model reads your prompt, before it writes anything. My engine used to read a prompt the same way it writes an answer, one token at a time, at
   57 tokens per second. A 1,900-token prompt meant staring at nothing for half a minute.</p>
 
-  <p>It's at 749 tokens per second now for a 512-token prompt, and that same 1,900-token prompt takes about 2.6 seconds. This is how it got there.</p>
+  <p>It's at 765 tokens per second now for a 512-token prompt, and that same 1,900-token prompt takes about 2.5 seconds. This is how it got there.</p>
 
-  <img class="fig" src="../../images/prompt-steps.png" alt="Speed of reading a 512-token prompt: one token at a time 57 tokens per second, 32 together 229, 256 together 439, 512 together with shared experts 483, six faster GPU programs 717, faster matrix products 738, now 749, llama.cpp 711">
+  <img class="fig" src="../../images/prompt-steps.png" alt="Speed of reading a 512-token prompt: one token at a time 57 tokens per second, 32 together 229, 256 together 439, 512 together with shared experts 483, six faster GPU programs 717, faster matrix products 738, now 765, llama.cpp 737">
   <p class="cap">Medians from several sessions, which can differ by about 3%. From "256 together" on, loading the model isn't counted anymore, which is also how llama.cpp does it.</p>
 
   <h2>Fetch once, use many times</h2>
@@ -80,18 +86,21 @@
   <p>The last bit came for free. The cheaper way to unpack experts that I found <a href="../faster-decode/">for decode</a> works here too.</p>
 
   <h2>Did I beat llama.cpp?</h2>
-  <p>Yes, but not by as much as with decode, and it depends on the length.</p>
+  <p>Yes, but not by as much as with decode, and it depends on the length. These are against llama.cpp's newest version on Dec 24. The part by part comparisons above are against the older one I started with.</p>
 
   <table class="plain">
     <tr><th>Prompt tokens</th><th>Mine</th><th>llama.cpp</th><th></th></tr>
-    <tr><td>512</td><td>749</td><td>711</td><td>+5%</td></tr>
-    <tr><td>1,048</td><td>734</td><td>661</td><td>+11%</td></tr>
-    <tr><td>8,094</td><td>687</td><td>615</td><td>+12%</td></tr>
-    <tr><td>31,765</td><td>696</td><td>610</td><td>+14%</td></tr>
+    <tr><td>512</td><td>765</td><td>737</td><td>+4%</td></tr>
+    <tr><td>1,048</td><td>742</td><td>688</td><td>+8%</td></tr>
+    <tr><td>8,094</td><td>692</td><td>633</td><td>+9%</td></tr>
+    <tr><td>31,765</td><td>679</td><td>616</td><td>+10%</td></tr>
   </table>
 
-  <p>Below 512 tokens it's basically a tie once you take out llama.cpp's startup cost. And llama.cpp's own benchmark, which uses random tokens, gave it 786 at 512 tokens, which is more than my 749. So I'm comfortable saying I'm faster on long prompts, and I wouldn't bet money on the short ones.
+  <p>Up to 512 tokens it's a tie once you take out llama.cpp's startup cost, about 27 ms. And llama.cpp's own benchmark, which uses random tokens, gave the older version 786 at 512 tokens, which is more than my 765. So I'm comfortable saying I'm faster on long prompts, and I wouldn't bet money on the short ones.
   llama.cpp is also still faster at the DeltaNet matrices (141 ms, I'm at 178).</p>
+
+  <p>One thing I only noticed while rerunning all this: llama.cpp writes different text depending on how it reads the prompt. On the two texts I checked,
+  one token at a time gave one answer and batches of 512 gave another. My engine matches the first. So when I say I give the same answers, that's the llama.cpp I mean.</p>
 
   <h2>What I took away</h2>
   <ul>
