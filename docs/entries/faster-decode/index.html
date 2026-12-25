@@ -21,7 +21,7 @@
   <div class="meta">Dec 23, 2026 &middot; numbers updated Dec 24</div>
 
   <p>At the end of <a href="../q4k-unpack/">my first post</a> I wrote that unpacking 4-bit weights is "basically free".
-  It wasn't. It turned out to be the most expensive thing my engine did, and fixing it was the biggest win in this post.</p>
+  It wasn't. It turned out to be the most expensive thing my engine did, and fixing it was the biggest win.</p>
 
   <p>Decode is the part where the model writes its answer, one token at a time. My first version that got the right answers
   did 35.9 tokens per second, and llama.cpp did about 46. Now I'm at 67.3, and llama.cpp's newest version does 46.3. Here's where the time went.</p>
@@ -98,7 +98,7 @@ as_type&lt;half2&gt;((v &amp; 0x000F000Fu) | 0x64006400u) - 1024.0h</code></pre>
   3.7 to 1.4 ms per token at around 1,900 tokens.</p>
 
   <p>So of course I tried the same thing everywhere else. It was useless at best, and the LM head went from 1.6 to 6.0 ms. My best guess is that
-  the other parts already have thousands of rows keeping the memory busy, but I never proved it.</p>
+  the other parts already have thousands of rows keeping the memory busy, but I didn't care enough to look into it. Sorry!</p>
 
   <h2>The GPU was waiting for the CPU</h2>
   <p>After each token, the GPU handed its scores to the CPU, the CPU picked the most likely token, and only then could the GPU start on the next one.</p>
@@ -110,7 +110,8 @@ as_type&lt;half2&gt;((v &amp; 0x000F000Fu) | 0x64006400u) - 1024.0h</code></pre>
   picks the token itself, so the next step is already in the queue
   before the current one is done. That last piece alone removed 0.7 ms of doing nothing per token, and went from 61.7 to 64.1 tokens per second.</p>
 
-  <p>There's a catch. This only works when you always take the most likely token. <code>chat</code> picks randomly by default, and it still does that on the CPU, so it doesn't get this one.</p>
+  <p>There's a catch. This only works when you always take the most likely token. The repo also has a small chat program for talking to the model,
+  and that one picks randomly among the likely tokens by default. That still happens on the CPU, so chatting doesn't get the speedup from this last step.</p>
 
   <h2>One core with too much work</h2>
   <p>This one is easy to miss. One of the mixing steps has 260 rows, and I was handing them out in groups of 4. That's 65 groups, and my GPU has 32 cores. So 31 cores got
@@ -125,20 +126,23 @@ as_type&lt;half2&gt;((v &amp; 0x000F000Fu) | 0x64006400u) - 1024.0h</code></pre>
   <img class="fig" src="../../images/answer-left.png" alt="Of 14.3 ms per token, before the memory change, fetching the weights took 9.2 ms, waiting 3.6 ms and the rest 1.5 ms">
 
   <p>Almost two thirds of the time was now just reading weights, and I can't make the memory faster. There were 733 waits left, and most of them are real, because
-  the next step needs the result. I measured the most I could save by merging the ones that still look mergeable, and it was about 4%. That's where I stopped.</p>
+  the next step needs the result. I measured the most I could save by merging the ones that still look mergeable, and it was about 4%. That's where I stopped.
+  I was also very sad about the whole inference thing dying at this point, and I realized the ROI was slowly starting to diminish in terms of performance gains and learning.</p>
 
   <h2>Then I gave 12 GB back</h2>
-  <p>Being faster doesn't count for much if it costs a pile of memory, and when I finally measured it, my engine was using about 35 GB against llama.cpp's 22.
-  The model file has an 11.5 GB lookup table. A token needs 16 short rows of it, 1,152 bytes, and I was keeping the whole thing in GPU memory. llama.cpp leaves it
+  <p>I profiled memory really late, and my jaw dropped when I did. My engine was using about 35 GB against llama.cpp's 22.</p>
+
+  <p>It turned out to be one small thing. The model file has an 11.5 GB lookup table, the <a href="../inside-qwen4/">n-gram table</a>. A token needs 16 short rows of it, 1,152 bytes, and I was keeping the whole thing in GPU memory. llama.cpp leaves it
   on disk and reads only the rows it needs.</p>
 
-  <p>Now I do the same. The catch is that the GPU picks the next token, so it has to wait a moment while the CPU fetches that token's rows. That cost about 2.5% of
-  writing speed, and memory is now about the same as llama.cpp's: 22.7 GB against 22.3 on a 1,898-token prompt.</p>
+  <p>Now I do the same, and it was a quick fix. The catch is that the GPU picks the next token, so it has to wait a moment while the CPU fetches that token's rows. That cost about 2.5% of
+  writing speed, and memory is now about the same as llama.cpp's, 22.7 GB against 22.3 on a 1,898-token prompt.
+  There would've been no point in all this if I was just going to trade off hella memory for tokens per second.</p>
 
   <h2>What I took away</h2>
   <ul>
-    <li>Counting bytes tells you how fast something could be. It doesn't tell you what's slow. My "basically free" came from counting bytes.</li>
-    <li>Most of the wins weren't clever math. They came from finding parts of the GPU that had nothing to do.</li>
+    <li>Counting bytes doesn't tell the whole story about speed.</li>
+    <li>Keep the GPU workin (yeah, no shit, I know).</li>
     <li>A trick that makes one part 2.6 times faster can make another part almost 4 times slower, so I stopped guessing and measured everything.</li>
   </ul>
 </div>

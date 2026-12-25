@@ -59,16 +59,18 @@
     <tr><td>256</td><td>5.9</td></tr>
   </table>
 
-  <p>So bigger batches it is. 256 tokens got me to 439, and 512 tokens with up to 32 sharing an expert got me to
-  483. I had expected a lot more from that last one. But even in a batch of 256, half of the experts that get used only have 4 tokens or fewer,
-  so there isn't much to share.</p>
+  <p>So bigger batches it is. Reading 256 tokens at a time got me to 439. Then I read 512 at a time and let up to 32 tokens share an unpacked expert instead of 8,
+  which got me to 483.</p>
 
-  <h2>Then I had to do actual work</h2>
+  <p>I had expected a lot more from that last step, but a lot of experts just aren't that popular. Even with 256 tokens in a batch, half of the experts that get picked
+  are picked by 4 tokens or fewer. Room for 32 doesn't help an expert that only 4 tokens want.</p>
+
+  <h2>Finding the slow parts, again</h2>
   <p>At that point I timed every part of my engine and every part of llama.cpp, and lined them up. About half of the gap was the experts. I wrote six changes from that list, and none of them changes a single bit of the output.</p>
 
   <table class="plain">
     <tr><th>What I changed</th><th>Saved per 512 tokens</th></tr>
-    <tr><td>4 groups of threads share one copy of an expert's unpacked weights. Before, each group made its own. I also sort the picks by counting them (0.3 ms) instead of comparing each pick with all the others (13.7 ms)</td><td>137 ms</td></tr>
+    <tr><td>4 groups of threads share one copy of an expert's unpacked weights. Before, each group made its own. I also sort the picks by counting them instead of comparing each pick with all the others</td><td>137 ms</td></tr>
     <tr><td>Big matrices run 64 tokens per fetch, up from 32</td><td>32 to 52 ms</td></tr>
     <tr><td>Skip most of the last layer. Only the last token of a prompt decides what comes next, so the others don't need to finish</td><td>14 to 52 ms</td></tr>
     <tr><td>DeltaNet updates 8 rows of its summary together. It has to stop and add things up after every token, and with 1 row at a time it was mostly stopping</td><td>25 ms</td></tr>
@@ -79,14 +81,15 @@
   <p>That was the jump from 483 to 717. Yes, 32 threads were all working out the same number. I don't have a good excuse for that one.</p>
 
   <img class="fig" src="../../images/prompt-parts.png" alt="GPU time to read 512 prompt tokens by part, before, after and for llama.cpp. Experts 422, 283 and 293 ms. DeltaNet matrices 214, 178 and 141 ms. The other parts are smaller">
-  <p class="cap">"After" also includes the faster attention math from the next step (738 in the first graph).</p>
+  <p class="cap">"After" also includes the faster attention math from the next step (738 in the first graph). llama.cpp is the version I started with here, but the newest one is within 1% of it.</p>
 
   <p>Then I moved the attention math over to 8x8 matrix blocks, which the GPU has special instructions for. That got me to 738.</p>
 
-  <p>The last bit came for free. The cheaper way to unpack experts that I found <a href="../faster-decode/">for decode</a> works here too.</p>
+  <p>The last bit came for free. It has nothing to do with the 8x8 blocks. While working <a href="../faster-decode/">on decode</a> I had found a faster way to turn the experts' 4-bit weights back into floats.
+  Prefill has to unpack those same weights, so it got faster too, and that's how I got to 765.</p>
 
   <h2>Did I beat llama.cpp?</h2>
-  <p>Yes, but not by as much as with decode, and it depends on the length. These are against llama.cpp's newest version on Dec 24. The part by part comparisons above are against the older one I started with.</p>
+  <p>Uh sorta, for the most part, but not by as much as with decode.</p>
 
   <table class="plain">
     <tr><th>Prompt tokens</th><th>Mine</th><th>llama.cpp</th><th></th></tr>
@@ -96,10 +99,12 @@
     <tr><td>31,765</td><td>679</td><td>616</td><td>+10%</td></tr>
   </table>
 
-  <p>Up to 512 tokens it's a tie once you take out llama.cpp's startup cost, about 27 ms. And llama.cpp's own benchmark, which uses random tokens, gave the older version 786 at 512 tokens, which is more than my 765. So I'm comfortable saying I'm faster on long prompts, and I wouldn't bet money on the short ones.
-  llama.cpp is also still faster at the DeltaNet matrices (141 ms, I'm at 178).</p>
+  <p>On long prompts I'm 8 to 10% faster. Up to 512 tokens it's basically a tie, because about 27 ms of llama.cpp's time is just startup.
+  So I wouldn't bet money on the short ones.</p>
 
-  <p>One thing I only noticed while rerunning all this: llama.cpp writes different text depending on how it reads the prompt. On the two texts I checked,
+  <p>llama.cpp is also still faster at the DeltaNet matrices (141 ms vs. 178) for reasons I do not really know lol.</p>
+
+  <p>While rerunning all this I noticed that llama.cpp writes different text depending on how it reads the prompt. On the two texts I checked,
   one token at a time gave one answer and batches of 512 gave another. My engine matches the first. So when I say I give the same answers, that's the llama.cpp I mean.</p>
 
   <h2>What I took away</h2>

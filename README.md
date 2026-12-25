@@ -37,7 +37,7 @@ The model has two jobs, writing the answer and reading the prompt. They're slow 
 | Writing the answer | One token at a time, because each one depends on the last | Every single token has to pull ~3.27 GB of weights out of memory, and the GPU spends a lot of time waiting around |
 | Reading the prompt | Lots of tokens at once, because the whole text is already there | There's just a shit ton of math |
 
-**Writing the answer** went from 27.8 ms per token in my first working version to 14.8. Most of that came from keeping the GPU busy: unpacking the compressed weights with fewer memory reads, waiting less between steps, and letting the GPU pick the next token itself. The long version is in [Decode!](https://johnkimec.github.io/qwen4-35b-a3b-metal/entries/faster-decode/).
+**Writing the answer** went from 27.8 ms per token in my first working version to 14.8. Most of that came from keeping the GPU busy, which meant unpacking the compressed weights with fewer memory reads, waiting less between steps, and letting the GPU pick the next token itself. The long version is in [Decode!](https://johnkimec.github.io/qwen4-35b-a3b-metal/entries/faster-decode/).
 
 ![Before, the GPU was idle after every token until the CPU had picked it. Now the GPU picks the token itself and the next step is already queued](docs/images/gpu-hand-over.png)
 

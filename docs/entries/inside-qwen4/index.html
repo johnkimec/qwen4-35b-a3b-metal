@@ -70,20 +70,20 @@
   <div class="meta">Dec 15, 2026</div>
 
   <p>To rebuild Qwen4-35B-A3B in Metal I had to make every step of it match llama.cpp, so I spent a lot of time inside it.
-  This is the high-level version: what the parts are, what each one is for, and how good the evidence is that they help.</p>
+  This is the high-level version, so what the parts are, what each one is for, and whether Qwen's own tests show that they help.</p>
 
   <p>The name says it's a 35 billion parameter model that only uses about 3 billion of them on any one token. On top of that sits a lookup table of about 20 billion more.</p>
 
   <h2>The shape of it</h2>
-  <p>A token goes through 40 layers. Each one does two jobs: it looks back at the text so far, then it thinks about what it found with a handful of small networks called experts.
+  <p>A token goes through 40 layers. Each one does two jobs. It looks back at the text so far, then it thinks about what it found with a handful of small networks called experts.
   Three layers in a row look back one way, the fourth looks back another way, and that repeats ten times.</p>
 
   <img class="fig" src="../../images/model.png" alt="A token goes through 40 layers and comes out as the next token. The picture shows 4 layers, which repeat 10 times. Each layer is mix, then DeltaNet or attention, then mix, then experts. The first 3 layers use DeltaNet and the 4th uses attention">
 
   <p>Mixing attention with something cheaper isn't new, since <a href="https://huggingface.co/docs/transformers/en/model_doc/qwen4_exp">Qwen3.5 was already a hybrid</a>.
-  Qwen4 adds three things to it: a pickier kind of attention, a new way of carrying data between layers, and the lookup table.</p>
+  Qwen4 adds a pickier kind of attention, a new way of carrying data between layers, and the lookup table.</p>
 
-  <h2>DeltaNet: a summary that never grows</h2>
+  <h2>DeltaNet, a summary that never grows</h2>
   <p>Ordinary attention keeps something for every token it has seen and checks all of it again for each new one. The longer the text, the more memory and time it takes.</p>
 
   <p>The 30 DeltaNet layers keep a running summary of a fixed size and update it with each token. In my engine that's 2 MB per layer, about 60 MB in total, whether the prompt is ten words or a book.
@@ -92,8 +92,8 @@
   <p>The scores on this page come from Qwen's <a href="https://arxiv.org/abs/2608.30320">design report</a>. It's written about a bigger model, Qwen3.8-Flash-Next, so none of them were measured on the 35B one I run.
   For DeltaNet the report used small test models with 3 billion active parameters. The average score over nine tests was 49.9 with attention in every layer and 53.8 with the DeltaNet mix.</p>
 
-  <h2>Sparse attention: only look at what matters</h2>
-  <p>The other 10 layers use what Qwen calls QSA. It cuts the past into blocks of 4 tokens and gives each block one short label. A small scorer reads the labels, picks up to 512 blocks, and attention only looks inside those, plus the newest tokens that don't fill a block yet.
+  <h2>Sparse attention only looks at what matters</h2>
+  <p>The other 10 layers use Qwen Sparse Attention, or QSA for short. It cuts the past into blocks of 4 tokens and gives each block one short label. A small scorer reads the labels, picks up to 512 blocks, and attention only looks inside those, plus the newest tokens that don't fill a block yet.
   So a token reads about 2,000 earlier tokens at most, even when the text is a million long. Under that, it reads everything.</p>
 
   <p>On the report's bigger model, swapping full attention for QSA moved the average from 75.9 to 76.8, and on long-context tests from 78.8 to 80.9. At a million tokens the attention step itself ran 7.6 times faster on a prompt and 4.9 times faster while answering.
@@ -108,7 +108,7 @@
   <p>The idea is that something an early layer noticed can sit in one stream without being written over by everything that comes after. In the report's test this took the average from 50.9 to 54.7.
   DeepSeek's version of the same idea, mHC, got 54.5, which the authors call about the same.</p>
 
-  <h2>A lookup table for word pairs</h2>
+  <h2>The n-gram table, a lookup for word pairs</h2>
   <p>For each token the model looks at it together with the one or two tokens before, turns those into 16 row numbers, and reads those rows from a huge table. Nothing gets multiplied to get them.
   Common phrases get somewhere to live without the model having to work them out again in every layer.</p>
 
@@ -116,11 +116,17 @@
 
   <p>The evidence here is more mixed. Adding the table moved the report's average from 45.4 to 47.9. Making it bigger kept improving the training loss, while test scores leveled off.</p>
 
-  <h2>Experts: 8 out of 256</h2>
-  <p>After looking back, each token picks 8 of 256 small networks in that layer and also uses 1 that everyone shares. This is how 35 billion parameters cost about 3 billion per token.
-  It's an old idea by now, and on my Mac it's still where most of the time goes when reading a prompt.</p>
+  <h2>8 experts out of 256</h2>
+  <p>After looking back, each token picks 8 of 256 small networks in that layer and also uses 1 that everyone shares. This is how 35 billion parameters cost about 3 billion per token.</p>
 
-  <img class="fig" src="../../images/experts.png" alt="Every token picks 8 of 256 experts. After sorting, each expert is unpacked once and serves all tokens that picked it">
+  <p>An expert is a tiny network with its own weights. It takes the token's 2,048 numbers, works on them in a smaller space of 512, and turns the result back into 2,048.
+  All 256 have the same shape, but each one learned different weights, so each one reacts to different things. Nobody hands out the subjects. That comes out of training,
+  and it's usually not as neat as "the geography expert".</p>
+
+  <p>A small router decides who gets to work. It scores all 256 experts for the token, the 8 best ones run, and their answers get added up, with the higher scores counting for more.
+  The shared one goes on top.</p>
+
+  <img class="fig" src="../../images/expert-pick.png" alt="A token goes to a router, which scores all 256 experts. The 8 best run, plus 1 shared expert that always runs. Their answers are added up into the result">
 
   <h2>Watch it guess a word</h2>
   <p>Here's the whole trip in nine steps. The small label on each one is the real name of the part, if you want to look it up. Give the model the start of a sentence and watch how it picks what comes next.</p>

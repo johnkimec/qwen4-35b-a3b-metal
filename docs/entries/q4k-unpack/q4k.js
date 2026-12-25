@@ -131,7 +131,7 @@ if (typeof document !== "undefined") {
     },
     {
       t: "Four parts",
-      p: `A Q4_K block is always laid out the same way: two fp16 numbers, 12 bytes of packed scales, then 128 bytes of 4-bit weights.`,
+      p: `A Q4_K block is always laid out the same way, with two fp16 numbers, 12 bytes of packed scales, then 128 bytes of 4-bit weights.`,
       hl: (i) => "tint", filled: 0,
       panel: () => `
         <div class="parts">
@@ -162,7 +162,7 @@ if (typeof document !== "undefined") {
     },
     {
       t: "Scales and mins 4-7",
-      p: `The other half is spread out: the low 4 bits come from a nibble of bytes 8-11, and the high 2 bits are the spare top bits of bytes 0-7.`,
+      p: `The other half is spread out. The low 4 bits come from a nibble of bytes 8-11, and the high 2 bits are the spare top bits of bytes 0-7.`,
       hl: (i) => (i >= 4 && i < 16 ? "tint on" : "dim"), filled: 0,
       panel: () => `
         ${[4, 5, 6, 7].map((j) => {
@@ -178,13 +178,13 @@ if (typeof document !== "undefined") {
       hl: (i) => (i < 16 ? "tint on" : "dim"), filled: 0, panel: () => scTable(8, true),
     },
     {
-      t: "Low nibbles: w0 to w31",
+      t: "Low nibbles, w0 to w31",
       p: `Now the weights. Take the first 32 bytes of qs and keep only the low nibble of each (<code>q &amp; 0x0F</code>). That gives 32 integers from 0 to 15, which is all of sub-block 0.`,
       hl: (i) => (i >= 16 && i < 48 ? "tint on lo-on" : "dim"), filled: 32,
       panel: () => `<div class="row mono">q = byte &amp; 0x0F</div><div class="row mono">w = A<sub>0</sub>·q − B<sub>0</sub></div>${tracePanel(selected = 5)}`,
     },
     {
-      t: "High nibbles: w32 to w63",
+      t: "High nibbles, w32 to w63",
       p: `Same 32 bytes, now the high nibbles (<code>q &gt;&gt; 4</code>). These are w32-w63, sub-block 1. So each byte holds two weights 32 apart. One mask and one shift each give you a whole sub-block that shares a scale.`,
       hl: (i) => (i >= 16 && i < 48 ? "tint on hi-on" : "dim"), filled: 64,
       panel: () => `<div class="row mono">q = byte &gt;&gt; 4</div><div class="row mono">w = A<sub>1</sub>·q − B<sub>1</sub></div>${tracePanel(selected = 37)}`,
